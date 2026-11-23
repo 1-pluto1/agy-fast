@@ -2747,37 +2747,297 @@ function getLineWindowOffsets(text, lineStarts, startLine, endLine) {
 }
 var MAX_NEARBY_LINES = 26;
 var MAX_DRIFT_RECOVERY_LINES = 50;
-function formatNearbyLines(text, startLine, endLine) {
+var MAX_WS_SCAN_LINES = 5e4;
+var MAX_WS_COMPARISONS = 2e5;
+var MAX_EXTRA_WS_MATCHES = 50;
+var MAX_CLOSEST_EVALUATIONS = 2e3;
+var HUGE_FILE_FALLBACK_WINDOW_RADIUS = 2e3;
+var TAB_MARKER_LEGEND = " (\u2192 = \\t tab; use real \\t in target, not \u2192)";
+function regionHasLeadingTab(fileLines, from, to) {
+  for (let ln = from; ln <= to; ln++) {
+    const lineText = fileLines[ln - 1] ?? "";
+    if (/^ *\t/.test(lineText)) return true;
+  }
+  return false;
+}
+function fileHasLeadingTabSample(fileLines, startIdx = 0, endIdx = fileLines.length - 1) {
+  const from = Math.max(0, startIdx);
+  const to = Math.min(fileLines.length - 1, endIdx, from + 5e3 - 1);
+  for (let idx = from; idx <= to; idx++) {
+    if (/^ *\t/.test(fileLines[idx] ?? "")) return true;
+  }
+  return false;
+}
+function hasLeadingTabDisplayMarker(text) {
+  return /(?:^|\n)[\t ]*→/.test(text);
+}
+function stripLeadingTabDisplayMarkers(line) {
+  return line.replace(/^[\t →]+/, (ws) => ws.replace(/→/g, "	"));
+}
+function renderSnippetLine(lineText, showLeadingTabs) {
+  const rendered = showLeadingTabs ? lineText.replace(/^[\t ]+/, (ws) => ws.replace(/\t/g, "\u2192")) : lineText;
+  return rendered.length > 160 ? `${sliceSafeChars(rendered, 157)}...` : rendered;
+}
+function formatNearbyLines(fileLines, startLine, endLine) {
   if (startLine === void 0 && endLine === void 0) return "";
-  const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
   const from = Math.max(1, (startLine ?? endLine ?? 1) - 2);
-  const rawTo = Math.min(lines.length, (endLine ?? startLine ?? 1) + 2);
+  const rawTo = Math.min(fileLines.length, (endLine ?? startLine ?? 1) + 2);
   if (from > rawTo) return "";
   const truncated = rawTo - from + 1 > MAX_NEARBY_LINES;
   const to = truncated ? from + MAX_NEARBY_LINES - 1 : rawTo;
+  const showLeadingTabs = regionHasLeadingTab(fileLines, from, to);
+  const tabLegend = showLeadingTabs ? TAB_MARKER_LEGEND : "";
   const snippet = [];
   for (let ln = from; ln <= to; ln++) {
-    const lineText = lines[ln - 1] ?? "";
-    snippet.push(
-      `    ${ln}: ${lineText.length > 160 ? `${sliceSafeChars(lineText, 157)}...` : lineText}`
-    );
+    const lineText = fileLines[ln - 1] ?? "";
+    snippet.push(`    ${ln}: ${renderSnippetLine(lineText, showLeadingTabs)}`);
   }
   const extra = truncated ? `
     ... (${rawTo - to} more lines in range omitted)` : "";
   return `
-  Nearby lines (${from}-${to}):
+  Nearby lines (${from}-${to})${tabLegend}:
 ${snippet.join("\n")}${extra}`;
+}
+function detectWhitespaceMismatchHint(fileLines, normTarget, rangeStartLine, rangeEndLine, outsideRangeLabel = false, preTrimmedFileLines) {
+  if (fileLines.length === 0 || !normTarget) return null;
+  const rawTargetLines = normTarget.split("\n");
+  if (normTarget.endsWith("\n") && rawTargetLines.length > 1) {
+    rawTargetLines.pop();
+  }
+  const m = rawTargetLines.length;
+  if (m === 0) return null;
+  const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
+  const scanEnd = Math.min(
+    fileLines.length - 1,
+    (rangeEndLine ?? fileLines.length) - 1
+  );
+  if (scanStart > scanEnd) return null;
+  const scanLen = scanEnd - scanStart + 1;
+  if (scanLen < m) return null;
+  const hasLeadingArrow = hasLeadingTabDisplayMarker(normTarget);
+  const allowLocationlessArrowFallback = outsideRangeLabel || rangeStartLine === void 0 && rangeEndLine === void 0;
+  if (scanLen > MAX_WS_SCAN_LINES) {
+    if (hasLeadingArrow && allowLocationlessArrowFallback && fileHasLeadingTabSample(fileLines, scanStart, scanEnd)) {
+      return " Target contains literal '\u2192' tab display markers; replace them with real '\\t' tab characters.";
+    }
+    return null;
+  }
+  const hasValidPreTrimmed = preTrimmedFileLines !== void 0 && preTrimmedFileLines.length === fileLines.length;
+  let localTrimmed = null;
+  const getTrimmed = (idx) => {
+    if (hasValidPreTrimmed) return preTrimmedFileLines[idx];
+    if (localTrimmed === null) {
+      localTrimmed = new Array(scanLen);
+    }
+    const rel = idx - scanStart;
+    let val = localTrimmed[rel];
+    if (val === void 0) {
+      val = fileLines[idx].trim();
+      localTrimmed[rel] = val;
+    }
+    return val;
+  };
+  let comparisons = 0;
+  const pickAnchor = (trimmedTarget) => {
+    let anchorIdx = 0;
+    let bestScore = -1;
+    for (let k = 0; k < m; k++) {
+      const line = trimmedTarget[k];
+      if (line.length === 0) continue;
+      const hasIdentifier = /[A-Za-z0-9_$\u4e00-\u9fff]/.test(line);
+      const score = line.length + (hasIdentifier ? 1e3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        anchorIdx = k;
+      }
+    }
+    return { idx: anchorIdx, text: trimmedTarget[anchorIdx] };
+  };
+  const classifyMismatch = (startIdx, effectiveTargetLines, trimmedTarget, isArrowPass) => {
+    let literalTabMarkerInTabFile = false;
+    let literalTabMarkerInSpaceFile = false;
+    let literalTabMarkerOther = false;
+    let fileTabsTargetSpaces = false;
+    let fileSpacesTargetTabs = false;
+    let mixedTabSpace = false;
+    let indentWidthDiff = false;
+    let trailingWhitespaceDiff = false;
+    for (let k = 0; k < m; k++) {
+      const fLine = fileLines[startIdx + k];
+      const rawLine = rawTargetLines[k];
+      if (fLine === rawLine) continue;
+      const effLine = effectiveTargetLines[k];
+      const lineHasArrow = isArrowPass && /^[\t ]*→/.test(rawLine);
+      if (trimmedTarget[k].length === 0) {
+        if (lineHasArrow) {
+          if (fLine.includes("	")) {
+            literalTabMarkerInTabFile = true;
+          } else if (fLine.includes(" ")) {
+            literalTabMarkerInSpaceFile = true;
+          } else {
+            literalTabMarkerOther = true;
+          }
+        }
+        if (fLine !== effLine) {
+          trailingWhitespaceDiff = true;
+        }
+        continue;
+      }
+      const fLead = /^[\t ]*/.exec(fLine)[0];
+      const tLead = /^[\t ]*/.exec(effLine)[0];
+      const fTrail = /[\t ]*$/.exec(fLine)[0];
+      const tTrail = /[\t ]*$/.exec(effLine)[0];
+      if (lineHasArrow) {
+        if (fLead.includes("	")) {
+          literalTabMarkerInTabFile = true;
+        } else if (fLead.includes(" ")) {
+          literalTabMarkerInSpaceFile = true;
+        } else {
+          literalTabMarkerOther = true;
+        }
+      }
+      if (fLead !== tLead) {
+        const fHasTab = fLead.includes("	");
+        const tHasTab = tLead.includes("	");
+        const fHasSpace = fLead.includes(" ");
+        const tHasSpace = tLead.includes(" ");
+        const rawLead = lineHasArrow ? /^[\t →]*/.exec(rawLine)[0] : "";
+        const arrowOnlyNonTabConflict = lineHasArrow && !fHasTab && !rawLead.includes("	");
+        if (!arrowOnlyNonTabConflict) {
+          if (fHasTab && fHasSpace || tHasTab && tHasSpace) {
+            mixedTabSpace = true;
+          } else if (fHasTab && !fHasSpace && !tHasTab && tHasSpace) {
+            fileTabsTargetSpaces = true;
+          } else if (!fHasTab && fHasSpace && tHasTab && !tHasSpace) {
+            fileSpacesTargetTabs = true;
+          } else {
+            indentWidthDiff = true;
+          }
+        }
+      }
+      if (fTrail !== tTrail) {
+        trailingWhitespaceDiff = true;
+      }
+    }
+    const reasons = [];
+    if (literalTabMarkerInTabFile) {
+      reasons.push(
+        "target contains literal '\u2192' tab display markers; replace them with real '\\t' tab characters"
+      );
+    } else if (literalTabMarkerInSpaceFile) {
+      reasons.push(
+        "target contains literal '\u2192' tab display markers (file uses spaces, not tabs)"
+      );
+    } else if (literalTabMarkerOther) {
+      reasons.push("target contains literal '\u2192' tab display markers");
+    }
+    if (mixedTabSpace || fileTabsTargetSpaces && fileSpacesTargetTabs) {
+      reasons.push("mixed tab/space indentation");
+    } else if (fileTabsTargetSpaces) {
+      reasons.push("file uses tabs (\\t), target used spaces");
+    } else if (fileSpacesTargetTabs) {
+      reasons.push("file uses spaces, target used tabs (\\t)");
+    } else if (indentWidthDiff) {
+      reasons.push("indentation width mismatch");
+    }
+    if (trailingWhitespaceDiff) {
+      reasons.push("trailing horizontal whitespace mismatch");
+    }
+    return reasons;
+  };
+  const scanPass = (effectiveTargetLines, trimmedTarget, isArrowPass) => {
+    if (!trimmedTarget.some((l) => l.length > 0)) return null;
+    const anchor = pickAnchor(trimmedTarget);
+    const lastStart = scanEnd - m + 1;
+    let firstMatch = null;
+    let extraMatches = 0;
+    let cappedExtra = false;
+    for (let i = scanStart; i <= lastStart; i++) {
+      if (comparisons >= MAX_WS_COMPARISONS) {
+        if (firstMatch && extraMatches > 0) cappedExtra = true;
+        break;
+      }
+      comparisons++;
+      if (getTrimmed(i + anchor.idx) !== anchor.text) continue;
+      let matched = true;
+      let hitCap = false;
+      for (let k = 0; k < m; k++) {
+        if (k === anchor.idx) continue;
+        if (comparisons >= MAX_WS_COMPARISONS) {
+          matched = false;
+          hitCap = true;
+          break;
+        }
+        comparisons++;
+        if (getTrimmed(i + k) !== trimmedTarget[k]) {
+          matched = false;
+          break;
+        }
+      }
+      if (hitCap) {
+        if (firstMatch && extraMatches > 0) cappedExtra = true;
+        break;
+      }
+      if (!matched) continue;
+      if (!firstMatch) {
+        const reasons = classifyMismatch(i, effectiveTargetLines, trimmedTarget, isArrowPass);
+        if (reasons.length === 0) continue;
+        firstMatch = { startIdx: i, reasons };
+      } else {
+        let differs = false;
+        for (let k = 0; k < m; k++) {
+          if (fileLines[i + k] !== rawTargetLines[k]) {
+            differs = true;
+            break;
+          }
+        }
+        if (!differs) continue;
+        if (extraMatches >= MAX_EXTRA_WS_MATCHES) {
+          cappedExtra = true;
+          break;
+        }
+        extraMatches++;
+      }
+    }
+    if (!firstMatch) return null;
+    const startLn = firstMatch.startIdx + 1;
+    const endLn = firstMatch.startIdx + m;
+    const loc = startLn === endLn ? `L${startLn}` : `L${startLn}-L${endLn}`;
+    const moreSuffix = extraMatches > 0 ? ` (+${extraMatches}${cappedExtra ? "+" : ""} more)` : "";
+    const scopePrefix = outsideRangeLabel ? " outside range" : "";
+    return ` Whitespace mismatch${scopePrefix} at ${loc}${moreSuffix}: ${firstMatch.reasons.join("; ")}.`;
+  };
+  const rawTrimmedTarget = rawTargetLines.map((l) => l.trim());
+  const rawMatch = scanPass(rawTargetLines, rawTrimmedTarget, false);
+  if (rawMatch) return rawMatch;
+  if (hasLeadingArrow) {
+    const unmarkedTargetLines = rawTargetLines.map(stripLeadingTabDisplayMarkers);
+    const unmarkedTrimmedTarget = unmarkedTargetLines.map((l) => l.trim());
+    const arrowMatch = scanPass(unmarkedTargetLines, unmarkedTrimmedTarget, true);
+    if (arrowMatch) return arrowMatch;
+    if (allowLocationlessArrowFallback && fileHasLeadingTabSample(fileLines, scanStart, scanEnd)) {
+      return " Target contains literal '\u2192' tab display markers; replace them with real '\\t' tab characters.";
+    }
+  }
+  return null;
 }
 function extractLineTokens(trimmedLine) {
   const tokens = trimmedLine.match(/[A-Za-z0-9_$]{3,}|[\u4e00-\u9fff]{2,}/g);
   if (tokens && tokens.length > 0) return tokens;
   return trimmedLine.split(/\s+/).map((s) => s.trim()).filter((s) => s.length >= 2);
 }
-function findClosestRegionSnippet(normalizedContent, normTarget, rangeStartLine, rangeEndLine) {
-  const fileLines = normalizedContent.split("\n");
+function findClosestRegionSnippet(fileLines, normTarget, rangeStartLine, rangeEndLine, preTrimmedFileLines) {
   if (fileLines.length === 0) return "";
-  const targetLines = normTarget.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+  const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
+  const scanEnd = Math.min(
+    fileLines.length - 1,
+    (rangeEndLine ?? fileLines.length) - 1
+  );
+  if (scanStart > scanEnd) return "";
+  const scanLen = scanEnd - scanStart + 1;
+  if (scanLen > MAX_WS_SCAN_LINES) return "";
+  const normalizeArrows = hasLeadingTabDisplayMarker(normTarget) && fileHasLeadingTabSample(fileLines, scanStart, scanEnd);
+  const targetLines = normTarget.split("\n").map((l) => (normalizeArrows ? stripLeadingTabDisplayMarkers(l) : l).trim()).filter((l) => l.length > 0);
   if (targetLines.length === 0) return "";
   let firstAnchorIdx = 0;
   for (let idx = 0; idx < targetLines.length; idx++) {
@@ -2803,13 +3063,21 @@ function findClosestRegionSnippet(normalizedContent, normTarget, rangeStartLine,
     tokens: new Set(extractLineTokens(targetLines[idx]))
   }));
   const targetTokenSets = targetLines.map((tl) => new Set(extractLineTokens(tl)));
-  const trimmedFileLines = fileLines.map((l) => l.trim());
-  const scanStart = Math.max(0, (rangeStartLine ?? 1) - 1);
-  const scanEnd = Math.min(
-    trimmedFileLines.length - 1,
-    (rangeEndLine ?? trimmedFileLines.length) - 1
-  );
-  if (scanStart > scanEnd) return "";
+  const hasValidPreTrimmed = preTrimmedFileLines !== void 0 && preTrimmedFileLines.length === fileLines.length;
+  let localTrimmed = null;
+  const getTrimmed = (idx) => {
+    if (hasValidPreTrimmed) return preTrimmedFileLines[idx];
+    if (localTrimmed === null) {
+      localTrimmed = new Array(scanLen);
+    }
+    const rel = idx - scanStart;
+    let val = localTrimmed[rel];
+    if (val === void 0) {
+      val = fileLines[idx].trim();
+      localTrimmed[rel] = val;
+    }
+    return val;
+  };
   const evaluatedStarts = /* @__PURE__ */ new Set();
   let bestStart = -1;
   let bestScore = 0;
@@ -2827,8 +3095,8 @@ function findClosestRegionSnippet(normalizedContent, normTarget, rangeStartLine,
     let total = 0;
     for (const k of scoreIndices) {
       const fIdx = candStart + k;
-      if (fIdx > scanEnd || fIdx >= trimmedFileLines.length) continue;
-      const fLine = trimmedFileLines[fIdx];
+      if (fIdx > scanEnd || fIdx >= fileLines.length) continue;
+      const fLine = getTrimmed(fIdx);
       const tLine = targetLines[k];
       if (!fLine || !tLine) continue;
       const tTokens = targetTokenSets[k];
@@ -2850,8 +3118,8 @@ function findClosestRegionSnippet(normalizedContent, normTarget, rangeStartLine,
     }
     return total;
   };
-  for (let i = scanStart; i <= scanEnd; i++) {
-    const line = trimmedFileLines[i];
+  for (let i = scanStart; i <= scanEnd && evaluatedStarts.size < MAX_CLOSEST_EVALUATIONS; i++) {
+    const line = getTrimmed(i);
     if (!line) continue;
     for (const anchor of anchors) {
       let matchedAnchor = false;
@@ -2876,21 +3144,22 @@ function findClosestRegionSnippet(normalizedContent, normTarget, rangeStartLine,
         bestScore = score;
         bestStart = candStart;
       }
+      if (evaluatedStarts.size >= MAX_CLOSEST_EVALUATIONS) break;
     }
   }
   if (bestStart < 0 || bestScore < 2.5) return "";
   const span = Math.min(Math.max(targetLines.length, 4), 8);
   const from = Math.max(1, bestStart + 1 - 2);
   const to = Math.min(fileLines.length, Math.min(from + 13, bestStart + 1 + span + 2));
+  const showLeadingTabs = regionHasLeadingTab(fileLines, from, to);
+  const tabLegend = showLeadingTabs ? TAB_MARKER_LEGEND : "";
   const snippet = [];
   for (let ln = from; ln <= to; ln++) {
     const lineText = fileLines[ln - 1] ?? "";
-    snippet.push(
-      `    ${ln}: ${lineText.length > 160 ? `${sliceSafeChars(lineText, 157)}...` : lineText}`
-    );
+    snippet.push(`    ${ln}: ${renderSnippetLine(lineText, showLeadingTabs)}`);
   }
   return `
-  Closest match near line ${bestStart + 1} (lines ${from}-${to}):
+  Closest match near line ${bestStart + 1} (lines ${from}-${to})${tabLegend}:
 ${snippet.join("\n")}`;
 }
 function planHunksForContent(normalizedContent, hunks, displayPath) {
@@ -2901,6 +3170,29 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
   const spans = [];
   const shiftedHunks = [];
   const errors = [];
+  let cachedFileLines = null;
+  let cachedTrimmedFileLines = null;
+  const getFileLines = () => {
+    if (cachedFileLines === null) {
+      if (normalizedContent.length === 0) {
+        cachedFileLines = [];
+      } else {
+        cachedFileLines = normalizedContent.split("\n");
+        if (normalizedContent.endsWith("\n") && cachedFileLines.length > 1) {
+          cachedFileLines.pop();
+        }
+      }
+    }
+    return cachedFileLines;
+  };
+  const getTrimmedFileLines = () => {
+    const lines = getFileLines();
+    if (lines.length > MAX_WS_SCAN_LINES) return void 0;
+    if (cachedTrimmedFileLines === null) {
+      cachedTrimmedFileLines = lines.map((l) => l.trim());
+    }
+    return cachedTrimmedFileLines;
+  };
   for (let idx = 0; idx < hunks.length; idx++) {
     const hunk = hunks[idx];
     if (!isPlainObject(hunk)) {
@@ -3004,14 +3296,64 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           }
           const effStart = hunk.startLine ?? 1;
           const effEnd = hunk.endLine ?? lineStarts.length;
+          const fileLines = getFileLines();
+          const trimmedFileLines = getTrimmedFileLines();
+          const outStart = fileLines.length > MAX_WS_SCAN_LINES ? Math.max(1, effStart - HUGE_FILE_FALLBACK_WINDOW_RADIUS) : void 0;
+          const outEnd = fileLines.length > MAX_WS_SCAN_LINES ? Math.min(fileLines.length, effEnd + HUGE_FILE_FALLBACK_WINDOW_RADIUS) : void 0;
+          const wsHint = detectWhitespaceMismatchHint(
+            fileLines,
+            normTarget,
+            effStart,
+            effEnd,
+            false,
+            trimmedFileLines
+          ) || detectWhitespaceMismatchHint(
+            fileLines,
+            normTarget,
+            outStart,
+            outEnd,
+            true,
+            trimmedFileLines
+          ) || "";
+          let snippetHint;
           if (effEnd - effStart + 1 > MAX_NEARBY_LINES - 4) {
-            hint += findClosestRegionSnippet(normalizedContent, normTarget, effStart, effEnd) || findClosestRegionSnippet(normalizedContent, normTarget) || formatNearbyLines(normalizedContent, effStart, effEnd);
+            snippetHint = findClosestRegionSnippet(
+              fileLines,
+              normTarget,
+              effStart,
+              effEnd,
+              trimmedFileLines
+            ) || findClosestRegionSnippet(
+              fileLines,
+              normTarget,
+              outStart,
+              outEnd,
+              trimmedFileLines
+            ) || formatNearbyLines(fileLines, effStart, effEnd);
           } else {
-            hint += formatNearbyLines(normalizedContent, hunk.startLine, hunk.endLine);
+            snippetHint = formatNearbyLines(fileLines, hunk.startLine, hunk.endLine);
           }
+          hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
         }
       } else {
-        hint += findClosestRegionSnippet(normalizedContent, normTarget);
+        const fileLines = getFileLines();
+        const trimmedFileLines = getTrimmedFileLines();
+        const wsHint = detectWhitespaceMismatchHint(
+          fileLines,
+          normTarget,
+          void 0,
+          void 0,
+          false,
+          trimmedFileLines
+        ) || "";
+        const snippetHint = findClosestRegionSnippet(
+          fileLines,
+          normTarget,
+          void 0,
+          void 0,
+          trimmedFileLines
+        );
+        hint = wsHint ? `${wsHint}${snippetHint}` : `${hint}${snippetHint}`;
       }
       errors.push(
         `${displayPath} hunk #${idx + 1}: target text not found${rangeNote}.${hint}`
