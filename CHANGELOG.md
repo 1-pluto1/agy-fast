@@ -5,6 +5,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Security & Reliability
+
+- **Notify-only background update checks by default (`src/utils/updater-core.ts`, `scripts/install.mjs`)**
+  - Changed the default `autoUpdate` mode from `auto` to `notify` so background checks only inspect GitHub release tags and surface a one-time session notice without silently replacing local executable files (`dist/*.mjs` / `rules/AGENTS.md`). Users who want background auto-apply can opt in explicitly via `config --auto-update auto` or `AGY_FAST_AUTO_UPDATE=auto` (existing explicit `config.json` preferences are preserved).
+- **Default workspace `cwd` write boundary for `apply_edits` & Plan Mode guard (`src/tools/apply-edits.ts`, `rules/AGENTS.md`, `scripts/install.mjs`)**
+  - Rejected `apply_edits` file writes and `verify.cwd` targets that escape workspace `cwd` (including `../`, out-of-workspace absolute paths, and symlink/directory-symlink escapes) by default with `0` files modified, while preserving in-workspace symlinks and `..hidden` filenames and supporting explicit opt-out via `AGY_FAST_ALLOW_OUTSIDE_CWD=1` (`0 B` MCP schema cost).
+  - Explicitly instructed agents in `rules/AGENTS.md` and `mcp-config --rules` never to invoke `apply_edits` (or write-side `run_checks`) during read-only Plan Mode.
+
+### Documentation
+
+- **Transparent trade-offs & security boundaries (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`)**
+  - Clarified that while Antigravity's Git/filesystem modified-files list and Git diff viewer work normally, `apply_edits` writes via the external MCP Node process and does not attach to built-in `edit_file` per-step inline diff cards or tool-level checkpoints; explicitly noted `quick_outline` is a zero-dep regex/lexical heuristic index (not a full AST/LSP); and added a candid trade-offs FAQ covering least-privilege read-only mode (`--tools batch_search,quick_outline,read_slices`), `--project` per-repo installation for non-coding chat hygiene, and `notify`-by-default update security.
+
+### 简体中文摘要（Unreleased）
+
+- **默认改为 `notify` 仅提醒更新（消除静默热更新供应链风险）**：将后台更新默认模式由 `auto` 调整为 `notify`，默认仅检测 GitHub Release 标签并展示一次性提示、绝不静默替换本机 `dist/*.mjs` 或规则文件；如需自动更新可显式运行 `config --auto-update auto`（已有显式配置不受影响）。
+- **`apply_edits` 默认工作区 `cwd` 写边界护栏与 Plan Mode 约束**：默认拦截越出工作区 `cwd` 的文件写入与 `verify.cwd`（含 `../`、工作区外绝对路径与软链接/目录软链接逃逸，`0` 文件改动；确需跨工作区写入可显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`，`0 B` Schema 成本），并在规则中明示只读 Plan Mode 禁用写工具。
+- **三语 README 诚实化修订与已知权衡专节**：如实区分 Git/文件列表感知与原生 `edit_file` 工具步级检查点差异、标明 `quick_outline` 为零依赖正则/词法启发式索引（非 AST/LSP），并补充最小权限只读模式（`--tools batch_search,quick_outline,read_slices`）与 `--project` 按项目安装建议。
+
+---
+
 ## [0.3.3] - 2026-11-29
 
 ### Added

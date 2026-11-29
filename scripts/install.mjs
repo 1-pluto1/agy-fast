@@ -365,7 +365,7 @@ Options:
   --prompt, --interactive, -i   (update) Check GitHub and ask before updating ([y]es/[n]o/[s]kip)
   --skip-version <ver|none>     (update) Skip notifications/auto-updates for a version ('none' clears)
   --force                       (update) Re-apply even if already on the same version
-  --auto-update auto|notify|off Configure background auto-update mode
+  --auto-update notify|auto|off Configure background update mode (default notify)
   --interval <hours>            Configure background check interval in hours (default 4)
   --channel release|main        Configure update channel (default release)
   --repo <url>                  Override git repository URL for updates
@@ -1416,7 +1416,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const effectiveAutoMode =
     process.env.AGY_FAST_AUTO_UPDATE?.trim().toLowerCase() ||
     updaterCfg.autoUpdate ||
-    "auto";
+    "notify";
   const effectiveInterval =
     process.env.AGY_FAST_UPDATE_INTERVAL_HOURS?.trim() ||
     updaterCfg.checkIntervalHours ||
@@ -1804,7 +1804,7 @@ async function runConfig(opts) {
 
   if (!opts.quiet) {
     console.log(`agy-fast updater config (${cfgPath}):`);
-    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "auto"}`);
+    console.log(`  - autoUpdate        : ${cfg.autoUpdate || "notify"}`);
     console.log(`  - checkIntervalHours: ${cfg.checkIntervalHours || 4}`);
     console.log(`  - channel           : ${cfg.channel || "release"}`);
     console.log(`  - repoUrl           : ${cfg.repoUrl || "https://github.com/INK-Q/agy-fast.git"}`);
@@ -1991,7 +1991,10 @@ async function runUpdate(opts) {
         );
       }
       console.log(
-        `  - Notify-only: node "${installerScriptPath}" config --auto-update notify`,
+        `  - Auto-update: node "${installerScriptPath}" config --auto-update auto`,
+      );
+      console.log(
+        `  - Turn off   : node "${installerScriptPath}" config --auto-update off`,
       );
     }
   }
@@ -2269,7 +2272,7 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("apply_edits")) {
     bullets.push(
-      "- **Safe multi-file edits**: Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
+      "- **Safe multi-file edits**: Never call `apply_edits` in read-only plan modes; writes stay inside `cwd` by default (`AGY_FAST_ALLOW_OUTSIDE_CWD=1` to opt out). Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
     );
   }
   if (enabled.has("run_checks")) {

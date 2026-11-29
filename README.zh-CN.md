@@ -26,11 +26,11 @@
 
 <br />
 
-**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 与 IDE）的零依赖、合规本地 [MCP](https://modelcontextprotocol.io/) 加速插件。它通过将高频代码搜索、多语言符号大纲提取、跨文件原子编辑与并发构建/测试合并为单次本地调用，并在会话启动时一次性注入 `<50 ms` 的工作区快照，显著降低任务耗时、Token 折算额度与上传流量——同时**完全无侵入**，不影响 Antigravity 原生界面、Diff 差异对比窗口、文件修改列表、检查点或安全校验。
+**`agy-fast`** 是一款面向 **Google Antigravity**（CLI `agy`、Desktop 2.0 与 IDE）的零依赖、合规本地 [MCP](https://modelcontextprotocol.io/) 加速插件。它通过将高频代码搜索、多语言符号大纲提取、跨文件原子编辑与并发构建/测试合并为单次本地调用，并在会话启动时一次性注入 `<50 ms` 的工作区快照，显著降低任务耗时、Token 折算额度与上传流量——仅基于官方扩展接口运行，不修改客户端程序，也不绕过 Antigravity 的内置安全校验。
 
-| 每 10 操作模型轮次 | 综合折算 Token 额度 | 工具返回上传字节 | 溢盘与原生 UI 影响 |
+| 每 10 操作模型轮次 | 综合折算 Token 额度 | 工具返回上传字节 | 溢盘与客户端侵入 |
 | :---: | :---: | :---: | :---: |
-| **-33.7%**<br><sub>`≥150k` 长上下文 `-38.2%` · 子代理 `-58.8%`</sub> | **-31.5%**<br><sub>`≥150k` 长上下文 `-36.5%` · 子代理 `-54.0%`</sub> | **-39.7%**<br><sub>未命中缓存新增输入 `-53.7%`</sub> | **0**<br><sub>`≤8.8 KB` 硬上限 · 原生 Diff 与 UI 零影响</sub> |
+| **-33.7%**<br><sub>`≥150k` 长上下文 `-38.2%` · 子代理 `-58.8%`</sub> | **-31.5%**<br><sub>`≥150k` 长上下文 `-36.5%` · 子代理 `-54.0%`</sub> | **-39.7%**<br><sub>未命中缓存新增输入 `-53.7%`</sub> | **0**<br><sub>`≤8.8 KB` 硬上限 · 零客户端补丁</sub> |
 
 <p align="center">
   <img src="assets/demo-before-after-zh.gif" alt="agy-fast 加速前后多文件任务实测对比：6 轮 48.2s 降至 2 轮 14.1s，零溢盘" width="100%" />
@@ -159,8 +159,8 @@ node scripts/install.mjs install --project /path/to/your-repo
 | **原生插件清单** | [`plugin.json`](plugin.json) | 符合官方规范的元数据，通过 `agy plugin validate --strict` 零警告校验 |
 | **本地常驻 MCP 服务** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 常驻本地进程，在 `agy-fast_fast` 下以急加载（`"eager": true`）暴露 5 个强类型合并工具 |
 | **会话启动快照钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照 |
-| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `6.2 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
-| **后台自动更新器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小时分离式后台检查，先暂存执行 MCP 冒烟校验再原子替换 |
+| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `6.3 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
+| **后台更新检查器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小时分离式后台检查（**默认仅 `notify` 提醒**，按需显式开启 `auto` 并先执行暂存 MCP 冒烟校验再原子替换） |
 | **离线基准测试工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本地解析 `transcript.jsonl` 并输出单次指标或前后 A/B 对比 |
 
 ## 实测数据
@@ -230,11 +230,11 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### 2. `apply_edits` — 原子多处/跨文件编辑 + 内联校验
 - **单次最多 50 个文件**：默认全内存预校验后原子写入（任意失配或重叠均不改动磁盘）；大批量可传 `bestEffort: true` 按文件原子提交成功项，并对失败项自动返回最相近代码行与行号漂移提示，便于精准重试。
-- **无损保留文件属性**：保留 CRLF/混合换行符、UTF-8 BOM、文件权限与软链接；支持 `startLine`/`endLine`（全局唯一匹配且偏移 `≤50` 行时自动纠偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 与可选 `+-2` 行紧凑差异输出 `diff: true`。
+- **工作区写边界与属性保留**：默认强制写入路径与 `verify.cwd` 位于当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接逃逸及 `.git` 元数据；确需跨工作区写入可显式设 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`）；无损保留 CRLF/混合换行符、UTF-8 BOM、文件权限与工作区内软链接；支持 `startLine`/`endLine`（全局唯一匹配且偏移 `≤50` 行时自动纠偏）、`replaceAll`、`create`/`overwrite`、`dryRun` 与可选 `+-2` 行紧凑差异输出 `diff: true`。
 - **可选内联 `verify`**：落盘后直接执行构建/类型检查/测试命令，自动过滤 Pino/Bunyan info JSON 与 Maven 尾注噪声，保留核心报错根因。
 
 ### 3. `quick_outline` — 极简多语言符号大纲提取
-- **扁平参数，单次最多 40 个文件** *（推荐 10–20 个/批）*：仅需传入扁平 `paths: string[]` 即可提取起止行号，覆盖 **TypeScript / JavaScript** *（含 Fastify/Express 路由与测试块）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 与 **JSON / YAML**，配合并行内置 `read_file` 极简顺手。
+- **扁平参数，单次最多 40 个文件** *（推荐 10–20 个/批）*：仅需传入扁平 `paths: string[]` 即可提取起止行号，覆盖 **TypeScript / JavaScript** *（含 Fastify/Express 路由与测试块）*、**HTML / Vue / Svelte**、**CSS / SCSS / Less**、**Python**、**Godot GDScript（`.gd`）**、**Go**、**Rust**、**Java / Kotlin / C# / Swift / C / C++**、**Shell**、**Markdown** 与 **JSON / YAML**，配合并行内置 `read_file` 极简顺手。*（零依赖正则/词法启发式索引，非完整 AST/LSP；遇到复杂宏或动态语法可能漏符号，定位为快速导航索引，修改关键耦合代码请配合 `read_file` 完整阅读上下文。）*
 
 ### 4. `read_slices` — 符号大纲 + 精确行段切片
 - **大纲与小切片合一**：支持同等 15 种格式符号大纲（支持单文件广度优先水填充分配），并可在同一次请求中顺带读取少量小行段（总输出死守 `≤8.8 KB` UTF-8 上限）；大段正文读取自动引导至并行内置 `read_file`。
@@ -290,27 +290,28 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 > 在本地克隆目录中，也可直接使用 `./install.sh <子命令>`（macOS/Linux）或 `.\install.ps1 <子命令>`（Windows）执行相同的插件管理子命令（`doctor`、`update`、`config`、`uninstall`）。
 
-### 零启动延迟的后台自动更新
+### 零启动延迟的后台更新检查（默认仅提醒）
 
-- **0 ms 启动阻塞**：每 **4 小时**在 `SessionStart` 吐出快照*之后*，异步拉起完全分离的后台更新进程（`dist/updater.mjs`）。
-- **先验证、再原子替换**：优先通过 `git ls-remote --tags`（无 `git` 时回退 GitHub Releases API）检测新版本，克隆至隔离暂存目录并完成 **MCP 实时冒烟校验**后，再按文件原子替换；损坏版本会被自动拦截，且用户自定义的 `rules/AGENTS.local.md`（需带 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 加载，已加入 `.gitignore`）在自动更新与手动重装时均会被完整保留。
-- **安全保护**：常规复制安装与干净的直接 `git clone` 安装会自动更新；`--link` 开发软链接与有未提交改动的仓库**绝不覆盖**（仅提示有新版本）。更新完成后将在下一次新会话开头展示一次性提示。
+- **0 ms 启动阻塞，默认绝不静默替换代码**：每 **4 小时**在 `SessionStart` 吐出快照*之后*，异步拉起完全分离的后台检查进程（`dist/updater.mjs`）。默认处于 **`notify`（仅提醒）模式**——仅检测 GitHub Release 标签并在下一次新会话开头展示一次性提醒，**不会**在后台静默覆盖本地 `dist/*.mjs` 或 `rules/AGENTS.md`；需更新时手动运行 `update` / `update --prompt`，或显式执行 `config --auto-update auto` 开启自动更新。
+- **先验证、再原子替换（更新时）**：克隆至隔离暂存目录并完成 **MCP 实时冒烟校验**后，再按文件原子替换；损坏版本会被自动拦截，且用户自定义的 `rules/AGENTS.local.md`（需带 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 加载，已加入 `.gitignore`）在更新与手动重装时均会被完整保留。
+- **安全保护**：即使开启 `auto`，`--link` 开发软链接与有未提交改动的仓库也**绝不覆盖**（仅提示）。随时可通过 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全关闭联网检查。
 
 <details>
 <summary>环境变量覆盖与更新生效说明</summary>
 
 | 环境变量 | 可选值 / 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `AGY_FAST_AUTO_UPDATE` | `auto` *（默认）* \| `notify` \| `off` | 覆盖已保存的自动更新模式 |
+| `AGY_FAST_AUTO_UPDATE` | `notify` *（默认）* \| `auto` \| `off` | 覆盖已保存的更新模式（`notify` 仅检查提醒；`auto` 显式开启后台自动更新；`off` 关闭检查） |
 | `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *（默认；`0.01..720`；CLI `--interval` 为 `1..720`）* | 后台检查间隔（小时） |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *（默认）* \| `main` | 跟踪稳定发版标签或 `main` 分支 |
 | `AGY_FAST_REPO` | Git 仓库地址 | 自定义镜像或 Fork 仓库地址 |
 | `AGY_FAST_TOOL_LOADING` | `eager` *（默认）* \| `lazy` | 覆盖安装/更新时写入 `mcp_config.json` 的 MCP 工具加载模式（亦支持 `config --tool-loading`） |
 | `AGY_FAST_CACHE_DIR` | 目录路径 *（默认 `~/.gemini/cache/agy-fast`）* | 覆盖本地缓存目录（存放 `config.json`、更新状态、锁文件与超限 `spills/` 溢写文件） |
 | `AGY_FAST_SPILL` | `1` *（默认）* \| `0` \| `off` | 开启/关闭超限结果自动溢写到 `<cache>/spills/`（针对截断的 `run_checks` / `apply_edits(verify)` / `batch_search` 保存完整输出；单文件上限 2 MiB、最多保留 20 份 FIFO 轮转） |
+| `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *（默认）* \| `1` | 默认禁止 `apply_edits` 向工作区 `cwd` 之外写入文件或指定 `verify.cwd`（含软链接逃逸）；仅在确需跨工作区写入时显式设为 `1` |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（默认）* \| `array` \| `string` | 控制 `apply_edits.edits` 参数格式策略（`auto` 在支持 `"eager": true` 的 CLI ≥1.5.8、桌面端 2.0、IDE 与第三方客户端统一走省 token 的强类型原生数组，在旧版懒加载 CLI 1.5.0–1.5.7 自动切换为 JSON 数组字符串以防 `[]` 丢参；服务端始终同时兼容两种格式） |
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手动覆盖自动探测到的 Antigravity 宿主端类型与版本 |
-| `AGY_FAST_TOOLS` | 逗号分隔工具名 *（默认全部 5 个）* | 仅暴露指定的 MCP 工具子集（亦支持 `--tools <列表>`） |
+| `AGY_FAST_TOOLS` | 逗号分隔工具名 *（默认全部 5 个）* | 仅暴露指定的 MCP 工具子集（亦支持 `--tools <列表>`；如 `batch_search,quick_outline,read_slices` 纯只读模式） |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *（默认）* \| `minimal` | 从 `tools/list` 剥离数值/数组范围约束关键字（`minimum`/`maximum`/`minItems`/`maxItems`），适配严格 JSON Schema 子集宿主（亦支持 `--schema-compat=minimal`，运行时校验不受影响） |
 
 **更新生效提示：** 新版 `rules/AGENTS.md` 与 `dist/session-start.mjs` 在下一次开启新会话时自动生效；Antigravity Desktop 2.0 / IDE 若需立即刷新常驻 MCP 服务，重载窗口或重启一次即可。
@@ -320,7 +321,8 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ## 合规与安全
 
 - **严格遵守官方接口**：仅使用 Antigravity 官方文档定义的插件扩展机制（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）。
-- **完全无侵入**：绝不影响 Antigravity 本身的表现与原生行为，**Diff 差异对比窗口**、**文件修改列表**、检查点与内置工具均保持原样工作。
+- **工作区写边界与 `.git` 防护**：`apply_edits` 默认将写入路径与 `verify.cwd` 严格限制在当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接逃逸与 `.git` 内部元数据；跨工作区写入需显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`），并在 `rules/AGENTS.md` 中明示只读 Plan Mode 禁止调用写工具。
+- **默认无静默远端热更新**：后台更新检查默认 **`notify` 仅提醒**（`auto` 需显式开启，`off` 可完全关闭联网检查）。
 - **不篡改安全与程序文件**：不修改客户端程序文件，不绕过、不禁用任何内置安全评估机制或认证流程。
 - **零每步阻塞钩子**：不注册 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 钩子。
 - **失败放行启动钩子**：`SessionStart` 遇到不可读目录或异常输入时返回 `{}` 并正常退出，绝不阻断会话启动。
@@ -328,8 +330,16 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ## 常见问题
 
-### 安装 `agy-fast` 会影响 Antigravity 的原生界面、Diff 窗口或文件修改列表吗？
-不会。`agy-fast` 完全运行在官方本地 Stdio MCP 与 `SessionStart` 插件接口之上，不修改客户端程序，也不会干扰 Antigravity 原生的 Diff 差异对比窗口、文件修改列表、检查点、内置工具或安全校验。
+### 安装 `agy-fast` 会影响 Antigravity 的原生界面、Diff 窗口、文件修改列表或检查点吗？
+- **原生界面、Git Diff 与文件修改列表**：`agy-fast` 不修改客户端程序，落盘改动会被 Antigravity 基于 Git / 文件系统的**文件修改列表**和 **Git Diff 对比视图**正常感知。
+- **原生 `edit_file` 单步 Diff 与工具级检查点（重要权衡）**：由于 `apply_edits` 在外部标准 MCP Node 进程中直接通过 `fs.writeFile` + 原子 `fs.rename` 写盘，**不会**与内置 `edit_file` 同等粒度地挂接每一步的 inline diff 卡片、逐 hunk 接受/拒绝界面或工具步级检查点。若你更看重原生逐处审阅或只需要纯只读加速，可通过 `--tools batch_search,quick_outline,read_slices`（或加上 `run_checks`）排除 `apply_edits`，让全部写操作留在原生 `edit_file`。
+
+### 已知权衡与安全边界：哪些场景适合装、哪些建议定制？
+`agy-fast` 面向**中大型多文件编码会话**设计，安装前建议了解以下明确权衡：
+- **全局常驻上下文税（`~11.5 KB` / 约 3k tokens）**：`rules/AGENTS.md`（`~6.3 KB`）+ 5 个急加载工具 Schema（`~5.2 KB`）会常驻系统提示词。若你的 Antigravity 日常包含大量纯写作/闲聊等非编码对话，建议改用 **`--project /path/to/repo` 按项目安装**而非全局安装，或配合 `--tool-loading lazy` / `--tools` 按需裁剪。
+- **最小权限纯只读模式**：如果不希望 MCP 进程拥有写文件或执行 Shell 命令权限，可用 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）仅暴露只读工具。
+- **启发式大纲定位与日志防丢失**：`quick_outline` 为零依赖正则/词法快速索引（非完整 AST/LSP，复杂宏或动态语法可能漏符号，关键修改请配合 `read_file` 看上下文）；`run_checks` / `verify` / `batch_search` 超过 `8.8 KB` 内联上限时会自动将完整原文溢写到 `<cache>/spills/`（末尾附 `Full output saved:` 路径），不会因为中段折叠丢失关键排错线索。
+- **默认无静默更新**：后台检查默认仅 `notify` 提醒，不会静默拉取远端代码覆盖本机文件，除非手动执行 `update` 或主动运行 `config --auto-update auto`。
 
 ### 除了提速，`agy-fast` 还能省 Token 额度和上传流量吗？
 可以。在连续 10 天脱敏真实编码日志实测中，单次 MCP 调用平均打包约 4.9 个操作，使每 10 次操作的模型轮次降低 **33.7%**、综合折算 Token 额度降低 **31.5%**（`≥150k` 长上下文省 **36.5%**，子代理省 **54.0%**）、工具回传上传字节降低 **39.7%**，且 `>60s` 卡顿轮次从 **31.2% 降至 7.4%**。

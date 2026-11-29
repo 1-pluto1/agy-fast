@@ -18,6 +18,7 @@ import {
   pickLatestSemverTag,
   readInstalledVersion,
   readUpdateState,
+  resolveUpdaterSettings,
   runPluginUpdate,
   shouldTriggerBackgroundCheck,
   skipUpdateVersion,
@@ -189,6 +190,18 @@ describe("auto-updater", () => {
       env: { ...envBase, AGY_FAST_AUTO_UPDATE: "off" },
     });
     assert.equal(disabledRes.status, "skipped-disabled");
+    assert.equal(await readInstalledVersion(pluginDir), "0.2.0");
+
+    // 1b. Default (unset AGY_FAST_AUTO_UPDATE and empty config.json) resolves to notify-only (no silent code overwrite)
+    const defaultSettings = await resolveUpdaterSettings(envBase);
+    assert.equal(defaultSettings.mode, "notify");
+    const defaultBgRes = await runPluginUpdate({
+      pluginDir,
+      background: true,
+      env: envBase,
+    });
+    assert.equal(defaultBgRes.status, "available");
+    assert.equal(defaultBgRes.latestVersion, "0.3.0");
     assert.equal(await readInstalledVersion(pluginDir), "0.2.0");
 
     // 2. Notify mode reports available update without overwriting files

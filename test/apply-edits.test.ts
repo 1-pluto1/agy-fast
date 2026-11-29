@@ -3,7 +3,12 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
-import { isGitInternalPath, runApplyEdits, type FileEdit } from "../src/tools/apply-edits.js";
+import {
+  isGitInternalPath,
+  isPathWithinDir,
+  runApplyEdits,
+  type FileEdit,
+} from "../src/tools/apply-edits.js";
 
 describe("apply_edits", () => {
   let tmpDir: string;
@@ -2746,6 +2751,128 @@ describe("apply_edits", () => {
       assert.match(boundary50Res.text, /auto-shifted L1-51->L101-L103/);
     } finally {
       await fs.rm(driftDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces workspace cwd write boundary by default and allows opt-out via AGY_FAST_ALLOW_OUTSIDE_CWD=1", async () => {
+    // 1. Unit checks for POSIX & Windows path containment (including '..hidden' and drive boundaries)
+    assert.equal(isPathWithinDir("/repo/src/a.ts", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo/..hidden", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo", "/repo", "linux"), true);
+    assert.equal(isPathWithinDir("/repo-other/a.ts", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("/etc/passwd", "/repo", "linux"), false);
+    assert.equal(isPathWithinDir("C:\\Repo\\src\\a.ts", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo\\..hidden", "c:\\repo", "win32"), true);
+    assert.equal(isPathWithinDir("C:\\Repo-Other\\a.ts", "c:\\repo", "win32"), false);
+    assert.equal(isPathWithinDir("D:\\Repo\\a.ts", "C:\\Repo", "win32"), false);
+
+    const parentTmp = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-boundary-"));
+    const workspaceDir = path.join(parentTmp, "workspace");
+    const outsideDir = path.join(parentTmp, "outside");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    const insideFile = path.join(workspaceDir, "inside.ts");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    await fs.writeFile(insideFile, "export const v = 1;\n", "utf8");
+    await fs.writeFile(outsideFile, "untouched\n", "utf8");
+
+    const prevAllow = process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+    try {
+      // 2. Relative '../' escape is rejected with 0 files modified (even under bestEffort: true)
+      const relEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        bestEffort: true,
+        edits: [
+          { path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] },
+          { path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "pwned" }] },
+        ],
+      });
+      assert.equal(relEscape.isError, true);
+      assert.match(relEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 3. Explicit absolute path outside cwd is also rejected
+      const absEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: outsideFile, hunks: [{ target: "untouched", replacement: "pwned" }] }],
+      });
+      assert.equal(absEscape.isError, true);
+      assert.match(absEscape.text, /refusing to write outside workspace cwd/);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+
+      // 4. verify.cwd escaping cwd is rejected before touching disk
+      const verifyEscape = await runApplyEdits({
+        cwd: workspaceDir,
+        verify: { command: "echo hi", cwd: "../outside" },
+        edits: [{ path: "inside.ts", hunks: [{ target: "v = 1;", replacement: "v = 2;" }] }],
+      });
+      assert.equal(verifyEscape.isError, true);
+      assert.match(verifyEscape.text, /'verify\.cwd' escapes workspace cwd/);
+      assert.equal(await fs.readFile(insideFile, "utf8"), "export const v = 1;\n");
+
+      // 5. Symlink escape (file symlink & dir symlink pointing outside cwd) is rejected
+      const fileLink = path.join(workspaceDir, "escape-file.txt");
+      const dirLink = path.join(workspaceDir, "escape-dir");
+      let fileSymCreated = false;
+      let dirSymCreated = false;
+      try {
+        await fs.symlink(outsideFile, fileLink);
+        fileSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      try {
+        await fs.symlink(outsideDir, dirLink, process.platform === "win32" ? "junction" : "dir");
+        dirSymCreated = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (process.platform !== "win32" || (code !== "EPERM" && code !== "ENOTSUP")) throw err;
+      }
+      if (fileSymCreated) {
+        const symFileRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-file.txt", hunks: [{ target: "untouched", replacement: "pwned" }] }],
+        });
+        assert.equal(symFileRes.isError, true);
+        assert.match(symFileRes.text, /refusing to write outside workspace cwd/);
+        assert.equal(await fs.readFile(outsideFile, "utf8"), "untouched\n");
+      }
+      if (dirSymCreated) {
+        const symDirRes = await runApplyEdits({
+          cwd: workspaceDir,
+          edits: [{ path: "escape-dir/new-file.txt", create: "pwned\n" }],
+        });
+        assert.equal(symDirRes.isError, true);
+        assert.match(symDirRes.text, /refusing to write outside workspace cwd/);
+        await assert.rejects(() => fs.stat(path.join(outsideDir, "new-file.txt")));
+      }
+
+      // 6. Files named '..hidden' inside cwd are allowed
+      const dotDotFile = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "..hidden", create: "ok\n" }],
+      });
+      assert.equal(dotDotFile.isError, false, dotDotFile.text);
+      assert.equal(await fs.readFile(path.join(workspaceDir, "..hidden"), "utf8"), "ok\n");
+
+      // 7. Explicit AGY_FAST_ALLOW_OUTSIDE_CWD=1 permits intentional cross-workspace writes
+      process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = "1";
+      const allowedRes = await runApplyEdits({
+        cwd: workspaceDir,
+        edits: [{ path: "../outside/secret.txt", hunks: [{ target: "untouched", replacement: "allowed" }] }],
+      });
+      assert.equal(allowedRes.isError, false, allowedRes.text);
+      assert.equal(await fs.readFile(outsideFile, "utf8"), "allowed\n");
+    } finally {
+      if (prevAllow === undefined) {
+        delete process.env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+      } else {
+        process.env.AGY_FAST_ALLOW_OUTSIDE_CWD = prevAllow;
+      }
+      await fs.rm(parentTmp, { recursive: true, force: true });
     }
   });
 });

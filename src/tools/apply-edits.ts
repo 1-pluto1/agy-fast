@@ -780,6 +780,43 @@ export function isGitInternalPath(
   return false;
 }
 
+export function isPathWithinDir(
+  targetPath: string,
+  baseDir: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const normBase =
+    platform === "win32"
+      ? pathMod.resolve(baseDir).toLowerCase()
+      : pathMod.resolve(baseDir);
+  const normTarget =
+    platform === "win32"
+      ? pathMod.resolve(targetPath).toLowerCase()
+      : pathMod.resolve(targetPath);
+  const rel = pathMod.relative(normBase, normTarget);
+  if (rel === "") {
+    return true;
+  }
+  return rel !== ".." && !rel.startsWith(`..${pathMod.sep}`) && !pathMod.isAbsolute(rel);
+}
+
+function isOutsideCwdWriteAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  let raw: string | undefined;
+  if (process.platform === "win32") {
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toUpperCase() === "AGY_FAST_ALLOW_OUTSIDE_CWD") {
+        raw = value;
+        break;
+      }
+    }
+  } else {
+    raw = env.AGY_FAST_ALLOW_OUTSIDE_CWD;
+  }
+  const norm = (raw ?? "").trim().toLowerCase();
+  return norm === "1" || norm === "true" || norm === "yes" || norm === "on";
+}
+
 async function canonicalizeTargetPath(absPath: string): Promise<string> {
   try {
     return await fs.realpath(absPath);
@@ -1812,9 +1849,22 @@ export async function runApplyEdits(
   const includeDiff = input.diff === true;
 
   const baseCwd = resolvePath(input.cwd || process.cwd());
+  const allowOutsideCwd = isOutsideCwdWriteAllowed();
+  const canonicalBaseCwd = await canonicalizeTargetPath(baseCwd);
 
   if (!input.dryRun && validatedVerify?.cwd) {
     const resolvedVerifyCwd = resolvePath(validatedVerify.cwd, baseCwd);
+    const canonicalVerifyCwd = await canonicalizeTargetPath(resolvedVerifyCwd);
+    if (
+      !allowOutsideCwd &&
+      (!isPathWithinDir(resolvedVerifyCwd, baseCwd) ||
+        !isPathWithinDir(canonicalVerifyCwd, canonicalBaseCwd))
+    ) {
+      return {
+        text: `Validation failed (0 files modified):\n- 'verify.cwd' escapes workspace cwd (${baseCwd}): ${validatedVerify.cwd}. Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace execution is intentional.`,
+        isError: true,
+      };
+    }
     try {
       const st = await fs.stat(resolvedVerifyCwd);
       if (!st.isDirectory()) {
@@ -1864,6 +1914,16 @@ export async function runApplyEdits(
       for (const err of entry.hunkAliasErrors) {
         errors.push(`${relPath} hunk #${err.hunkIndex + 1}: ${err.message}`);
       }
+      continue;
+    }
+    if (
+      !allowOutsideCwd &&
+      (!isPathWithinDir(absPath, baseCwd) ||
+        !isPathWithinDir(writeTargetPath, canonicalBaseCwd))
+    ) {
+      errors.push(
+        `${relPath}: refusing to write outside workspace cwd (${baseCwd}). Pass the target project's 'cwd' explicitly, or set AGY_FAST_ALLOW_OUTSIDE_CWD=1 if cross-workspace writes are intentional`,
+      );
       continue;
     }
     if (isGitInternalPath(absPath) || isGitInternalPath(writeTargetPath)) {

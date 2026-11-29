@@ -26,11 +26,11 @@ English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) ·
 
 <br />
 
-**`agy-fast`** is a zero-dependency, policy-compliant local [MCP](https://modelcontextprotocol.io/) plugin for **Google Antigravity** (CLI `agy`, Desktop 2.0, and IDE). It cuts agent wall-clock latency, billable token quota, and upload traffic by consolidating high-frequency searches, multi-language symbol outlines, atomic multi-file edits, and build/test checks into batched local calls—and injecting a sub-50 ms workspace snapshot once per session—without altering Antigravity's native UI, diff viewer, modified-files list, checkpoints, or safety checks.
+**`agy-fast`** is a zero-dependency, policy-compliant local [MCP](https://modelcontextprotocol.io/) plugin for **Google Antigravity** (CLI `agy`, Desktop 2.0, and IDE). It cuts agent wall-clock latency, billable token quota, and upload traffic by consolidating high-frequency searches, multi-language symbol outlines, atomic multi-file edits, and build/test checks into batched local calls—and injecting a sub-50 ms workspace snapshot once per session—without patching client binaries or bypassing Antigravity's built-in safety evaluations.
 
-| LLM Turns / 10 Actions | Est. Billable Quota | Tool-Return Upload | Spills & Native UI Impact |
+| LLM Turns / 10 Actions | Est. Billable Quota | Tool-Return Upload | Spills & Client Intrusion |
 | :---: | :---: | :---: | :---: |
-| **-33.7%**<br><sub>`-38.2%` ≥150k ctx · `-58.8%` subagents</sub> | **-31.5%**<br><sub>`-36.5%` ≥150k ctx · `-54.0%` subagents</sub> | **-39.7%**<br><sub>`-53.7%` uncached fresh input</sub> | **0**<br><sub>`≤8.8 KB` inline cap · Native diff & UI untouched</sub> |
+| **-33.7%**<br><sub>`-38.2%` ≥150k ctx · `-58.8%` subagents</sub> | **-31.5%**<br><sub>`-36.5%` ≥150k ctx · `-54.0%` subagents</sub> | **-39.7%**<br><sub>`-53.7%` uncached fresh input</sub> | **0**<br><sub>`≤8.8 KB` inline cap · Zero client patching</sub> |
 
 <p align="center">
   <img src="assets/demo-before-after.gif" alt="agy-fast Before vs. After multi-file workflow comparison: 6 turns (48.2s) reduced to 2 turns (14.1s) with 0 disk spills" width="100%" />
@@ -159,8 +159,8 @@ Empirical analysis of **55 real Antigravity sessions** (**8,446 LLM turns**, **1
 | **Plugin Manifest** | [`plugin.json`](plugin.json) | Standard Antigravity manifest; passes `agy plugin validate --strict` |
 | **Local Stdio MCP Server** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | Persistent local process exposing 5 eagerly loaded composite tools (`"eager": true`) under `agy-fast_fast` |
 | **Startup Snapshot Hook** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | Runs once on `SessionStart` (`~35–50 ms`, `250 ms` scan circuit-breaker + OS/home-dir skip list), emitting a `≤1.5 KB` workspace snapshot |
-| **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact (`~6.2 KB`) routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter, preserved across updates) |
-| **Background Auto-Updater** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker with staged MCP smoke verification |
+| **Routing & Hygiene Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Compact (`~6.3 KB`) routing guide with inlined schemas (supports user-owned `rules/AGENTS.local.md` with `trigger: always_on` frontmatter, preserved across updates) |
+| **Background Update Checker** | [`dist/updater.mjs`](dist/updater.mjs) | Detached 4 h release checker (**`notify`-only by default**; optional opt-in `auto` with staged MCP smoke verification) |
 | **Offline Benchmark CLI** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | Local `transcript.jsonl` analyzer and before/after A/B comparator |
 
 ## Real-World Benchmarks
@@ -232,11 +232,11 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 ### 2. `apply_edits` — Atomic Multi-Hunk & Multi-File Edits + Verify
 - **Up to 50 files per call:** Validates every hunk and overlap in memory before touching disk (`0` files modified on error), or pass `bestEffort: true` on larger batches so valid files commit atomically per file while failed files return closest-line / drifted-line snippets for targeted retry.
-- **Faithful file handling:** Preserves CRLF/mixed line endings, UTF-8 BOM, file permissions, and symlinks; supports `startLine`/`endLine` (with automatic recovery for globally unique drifts `<=50` lines), `replaceAll`, `create`/`overwrite`, `dryRun`, and optional compact `+-2`-line `diff: true` output.
+- **Faithful file handling & workspace boundary:** Enforces writes and `verify.cwd` inside workspace `cwd` by default (blocking `../`, out-of-workspace absolute paths, symlink escapes, and `.git` internals; opt out via `AGY_FAST_ALLOW_OUTSIDE_CWD=1`); preserves CRLF/mixed line endings, UTF-8 BOM, file permissions, and in-workspace symlinks; supports `startLine`/`endLine` (with automatic recovery for globally unique drifts `<=50` lines), `replaceAll`, `create`/`overwrite`, `dryRun`, and optional compact `+-2`-line `diff: true` output.
 - **Inline `verify`:** Optionally runs a build/typecheck/test command right after writing, stripping noisy logs (e.g., Pino/Bunyan info JSON, Maven footers) so root causes stay within budget.
 
 ### 3. `quick_outline` — Flat Multi-Language Symbol Outlines
-- **Up to 40 files per call** *(10–20 recommended per batch)*: Takes a flat `paths: string[]` array to extract exact `[startLine, endLine]` symbol/section maps for **TypeScript / JavaScript** *(incl. Fastify/Express routes & test blocks)*, **HTML / Vue / Svelte**, **CSS / SCSS / Less**, **Python**, **Godot GDScript (`.gd`)**, **Go**, **Rust**, **Java / Kotlin / C# / Swift / C / C++**, **Shell**, **Markdown**, and **JSON / YAML**—making outline-first exploration effortless before parallel built-in `read_file`.
+- **Up to 40 files per call** *(10–20 recommended per batch)*: Takes a flat `paths: string[]` array to extract exact `[startLine, endLine]` symbol/section maps for **TypeScript / JavaScript** *(incl. Fastify/Express routes & test blocks)*, **HTML / Vue / Svelte**, **CSS / SCSS / Less**, **Python**, **Godot GDScript (`.gd`)**, **Go**, **Rust**, **Java / Kotlin / C# / Swift / C / C++**, **Shell**, **Markdown**, and **JSON / YAML**—making outline-first exploration effortless before parallel built-in `read_file`. *(Zero-dependency regex/lexical heuristic index—not a full AST/LSP; complex macros or dynamic syntax may omit symbols, so use it as a fast map alongside `read_file` for full context.)*
 
 ### 4. `read_slices` — Symbol Outlines + Targeted Line Slices
 - **Outlines + piggybacked slices:** Supports the same 15-format outlines (with breadth-first water-filling per file) plus optional tiny `[startLine, endLine]` slices in one call under the `≤8.8 KB` UTF-8 budget, while steering bulk range reads (`>150` lines) to parallel built-in `read_file`.
@@ -292,27 +292,28 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 > From a local repository clone, `./install.sh <command>` (macOS/Linux) and `.\install.ps1 <command>` (Windows) accept the same subcommands (`doctor`, `update`, `config`, `uninstall`).
 
-### Zero-Latency Background Auto-Updater
+### Zero-Latency Background Update Checker (Notify-by-Default)
 
-- **0 ms session startup cost:** Every **4 hours**, `SessionStart` spawns a detached background process (`dist/updater.mjs`) *after* emitting the workspace snapshot.
-- **Verified before swap:** Checks GitHub release tags (`git ls-remote --tags` with GitHub Releases API fallback), clones into an isolated staging directory, runs a **live MCP smoke test**, and atomically replaces runtime files—automatically rejecting broken releases while preserving any user-created `rules/AGENTS.local.md` (add `---\ntrigger: always_on\n---` YAML frontmatter so Antigravity loads it; gitignored for `git clone` installs).
-- **Safe by design:** Standard copied installs and clean direct `git clone` installs auto-update automatically; `--link` dev symlinks and dirty git repos are **never overwritten** (notify-only). A one-time notice appears in the next new session when an update is applied or available.
+- **0 ms session startup cost & no silent code replacement by default:** Every **4 hours**, `SessionStart` spawns a detached background checker (`dist/updater.mjs`) *after* emitting the workspace snapshot. By default (`notify` mode), it **only checks** GitHub release tags and displays a one-time notice in the next new session—it **never** silently overwrites local `dist/*.mjs` or `rules/AGENTS.md` unless you explicitly run `update` / `update --prompt` or opt in via `config --auto-update auto`.
+- **Verified before swap (when updating):** Clones into an isolated staging directory, runs a **live MCP smoke test**, and atomically replaces runtime files—automatically rejecting broken releases while preserving any user-created `rules/AGENTS.local.md` (add `---\ntrigger: always_on\n---` YAML frontmatter so Antigravity loads it; gitignored for `git clone` installs).
+- **Safe by design:** `--link` dev symlinks and dirty git repos are **never overwritten** even if `auto` is enabled. You can disable all update checks permanently via `config --auto-update off` or `AGY_FAST_AUTO_UPDATE=off`.
 
 <details>
 <summary>Environment variable overrides &amp; applying updates</summary>
 
 | Environment Variable | Values / Default | Purpose |
 | :--- | :--- | :--- |
-| `AGY_FAST_AUTO_UPDATE` | `auto` *(default)* \| `notify` \| `off` | Overrides saved auto-update mode |
+| `AGY_FAST_AUTO_UPDATE` | `notify` *(default)* \| `auto` \| `off` | Overrides saved update mode (`notify` checks & alerts only; `auto` opts in to background atomic updates; `off` disables checks) |
 | `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *(default; `0.01..720`; CLI `--interval`: `1..720`)* | Background check interval in hours |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *(default)* \| `main` | Track stable semver release tags or `main` |
 | `AGY_FAST_REPO` | Git URL | Use a custom mirror or fork |
 | `AGY_FAST_TOOL_LOADING` | `eager` *(default)* \| `lazy` | Overrides the MCP tool loading mode written to `mcp_config.json` during install/update (also `config --tool-loading`) |
 | `AGY_FAST_CACHE_DIR` | Directory path *(default: `~/.gemini/cache/agy-fast`)* | Overrides the local cache directory for `config.json`, update state, lock files, and overflow `spills/` |
 | `AGY_FAST_SPILL` | `1` *(default)* \| `0` \| `off` | Enables/disables zero-dep spill-on-overflow saving full output of truncated `run_checks` / `apply_edits(verify)` / `batch_search` calls under `<cache>/spills/` (capped at 2 MiB/file, 20-file FIFO rotation) |
+| `AGY_FAST_ALLOW_OUTSIDE_CWD` | `0` *(default)* \| `1` | By default `apply_edits` blocks file writes and `verify.cwd` outside workspace `cwd` (including symlink escapes); set to `1` only if cross-workspace writes are intentional |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *(default)* \| `array` \| `string` | Controls `apply_edits.edits` schema (`auto` uses token-saving native arrays on eager-capable CLI ≥1.5.8, Desktop 2.0, IDE, and third-party hosts, and switches to JSON array strings on pre-eager CLI 1.5.0–1.5.7; server always accepts both) |
 | `AGY_FAST_HOST` | e.g. `cli@1.5.14`, `ide@2.7.0`, `desktop@2.34.0` | Overrides auto-detected Antigravity host surface & version |
-| `AGY_FAST_TOOLS` | Comma-separated tool names *(default: all 5)* | Exposes only the specified MCP tool subset (also `--tools <list>`) |
+| `AGY_FAST_TOOLS` | Comma-separated tool names *(default: all 5)* | Exposes only the specified MCP tool subset (also `--tools <list>`; e.g. `batch_search,quick_outline,read_slices` for read-only mode) |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *(default)* \| `minimal` | Strips numeric/array range keywords (`minimum`/`maximum`/`minItems`/`maxItems`) from `tools/list` for strict JSON Schema subset hosts (also `--schema-compat=minimal`; runtime validation stays unchanged) |
 
 **Applying updates:** Updated `rules/AGENTS.md` and `dist/session-start.mjs` take effect automatically on the next new session. In Antigravity Desktop 2.0 / IDE, reload or restart the window once to refresh the resident MCP server process.
@@ -322,7 +323,8 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ## Policy Compliance and Safety
 
 - **Official interfaces only:** Built exclusively on documented Antigravity extension APIs (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`).
-- **Non-invasive by design:** Never alters or interferes with Antigravity's native UI, **diff viewer/window**, **modified-files list**, checkpoints, or built-in tools.
+- **Workspace write boundary & `.git` guard:** `apply_edits` enforces writes and `verify.cwd` inside workspace `cwd` by default (blocking `../`, outside absolute paths, symlink escapes, and `.git` internal metadata; opt out explicitly via `AGY_FAST_ALLOW_OUTSIDE_CWD=1`), and `rules/AGENTS.md` prohibits calling write tools in read-only Plan Mode.
+- **No silent remote code replacement:** Background update checks default to **`notify`-only** (`auto` is opt-in, `off` disables all network checks).
 - **No safety or binary tampering:** Does not patch client binaries, alter authentication, or bypass Antigravity's built-in safety evaluations.
 - **Zero per-step blocking hooks:** Registers no `PreToolUse`, `PostToolUse`, `PreInvocation`, `PostInvocation`, or `Stop` hooks.
 - **Fail-open startup hook:** On unreadable directories or malformed stdin, `SessionStart` returns `{}` and exits cleanly—never blocking a session.
@@ -330,8 +332,16 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 ## FAQ
 
-### Does `agy-fast` affect Antigravity's native UI, diff viewer, or modified-files list?
-No. `agy-fast` runs strictly as a standard local Stdio MCP plugin with a `SessionStart` hook. It never patches the Antigravity client or interferes with the native diff viewer/window, modified-files list, checkpoints, built-in tools, or safety checks.
+### Does `agy-fast` affect Antigravity's native UI, diff viewer, modified-files list, or checkpoints?
+- **Native UI, Git diff viewer & modified-files list:** `agy-fast` never patches Antigravity binaries or UI. Because edits are written cleanly to disk, Antigravity's Git/filesystem-backed **modified-files list** and **Git diff viewer** reflect all changes normally.
+- **Per-step `edit_file` inline diff & tool-level checkpoints (trade-off):** Because `apply_edits` writes inside the standard external MCP Node process (`fs.writeFile` + atomic `fs.rename`), it does **not** attach to built-in `edit_file` per-step inline diff cards, per-hunk accept/reject UI, or tool-step checkpoints at the same granularity. If you prefer native per-hunk review or read-only MCP only, pass `--tools batch_search,quick_outline,read_slices` (or `batch_search,quick_outline,read_slices,run_checks`) so all edits stay on native `edit_file`.
+
+### Known trade-offs & security boundaries — who should use (or customize) `agy-fast`?
+`agy-fast` is designed for **multi-file coding sessions** and intentionally makes explicit engineering trade-offs:
+- **Always-on prompt overhead (`~11.5 KB` / ~3k tokens):** `rules/AGENTS.md` (`~6.3 KB`) + 5 eager MCP schemas (`~5.2 KB`) stay in system context. If you use Antigravity mainly for casual Q&A or writing rather than coding, install **per-project** (`--project /path/to/repo`) instead of globally, or switch to `--tool-loading lazy` / `--tools` subset.
+- **Read-only least-privilege option:** Don't want an MCP server that writes files or runs shell commands? Expose only read-only tools with `--tools batch_search,quick_outline,read_slices` (via `AGY_FAST_TOOLS` or `mcp-config --tools`).
+- **Heuristic outlines vs. AST/LSP & log folding:** `quick_outline` is a fast 0-dep regex/lexical index (not a full AST/LSP—pair with `read_file` for complex macros/coupling); when `run_checks`/`verify`/`batch_search` exceeds the `8.8 KB` inline cap, full untruncated output is automatically saved to `<cache>/spills/` (`Full output saved:`) so mid-log errors are never lost.
+- **No silent auto-updates:** Updates default to `notify`-only; nothing remote replaces local code unless you run `update` or explicitly opt in with `config --auto-update auto`.
 
 ### Does `agy-fast` save token quota and upload bandwidth in addition to reducing latency?
 Yes. Across 10 days of sanitized real coding transcripts, batching ~4.9 operations per MCP call reduced LLM turns by **33.7%**, estimated billable token quota by **31.5%** (**36.5%** in `≥150k`-token sessions; **54.0%** in subagents), tool-return upload bytes by **39.7%**, and `>60s` stall turns from **31.2% → 7.4%**.
