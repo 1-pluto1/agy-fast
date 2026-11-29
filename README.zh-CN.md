@@ -323,6 +323,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | 环境变量 | 可选值 / 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `AGY_FAST_AUTO_UPDATE` | `notify` *（默认）* \| `auto` \| `off` | 覆盖已保存的更新模式（`notify` 仅检查提醒；`auto` 显式开启后台自动更新；`off` 关闭检查） |
+| `AGY_FAST_REQUIRE_CHECKSUMS` | `0` *（默认）* \| `1` | 设为 `1` 时，强制要求目标 GitHub Release 必须提供且通过 `SHA256SUMS.txt` 校验（只要 Release 附带了 `SHA256SUMS.txt`，默认始终严格校对全部运行时文件与 commit SHA） |
 | `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *（默认；`0.01..720`；CLI `--interval` 为 `1..720`）* | 后台检查间隔（小时） |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *（默认）* \| `main` | 跟踪稳定发版标签或 `main` 分支 |
 | `AGY_FAST_REPO` | Git 仓库地址 | 自定义镜像或 Fork 仓库地址 |

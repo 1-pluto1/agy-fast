@@ -325,6 +325,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | Environment Variable | Values / Default | Purpose |
 | :--- | :--- | :--- |
 | `AGY_FAST_AUTO_UPDATE` | `notify` *(default)* \| `auto` \| `off` | Overrides saved update mode (`notify` checks & alerts only; `auto` opts in to background atomic updates; `off` disables checks) |
+| `AGY_FAST_REQUIRE_CHECKSUMS` | `0` *(default)* \| `1` | When `1`, `update` fails closed unless the target GitHub Release publishes a matching `SHA256SUMS.txt` asset (whenever `SHA256SUMS.txt` is present, checksums and commit pinning are always enforced) |
 | `AGY_FAST_UPDATE_INTERVAL_HOURS` | `4` *(default; `0.01..720`; CLI `--interval`: `1..720`)* | Background check interval in hours |
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *(default)* \| `main` | Track stable semver release tags or `main` |
 | `AGY_FAST_REPO` | Git URL | Use a custom mirror or fork |

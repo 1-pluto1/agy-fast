@@ -1929,6 +1929,12 @@ async function runUpdate(opts) {
     } else {
       if (!opts.quiet) {
         console.log(checkParsed.message);
+        if (checkParsed.commitSha) {
+          console.log(`Commit       : ${checkParsed.commitSha.slice(0, 12)}`);
+        }
+        if (checkParsed.compareUrl) {
+          console.log(`Compare diff : ${checkParsed.compareUrl}`);
+        }
         if (checkParsed.releaseUrl) {
           console.log(`Release notes: ${checkParsed.releaseUrl}`);
         }
@@ -1981,6 +1987,12 @@ async function runUpdate(opts) {
   if (!opts.quiet) {
     console.log(parsed.message);
     if (opts.checkOnly && parsed.status === "available") {
+      if (parsed.commitSha) {
+        console.log(`Commit       : ${parsed.commitSha.slice(0, 12)}`);
+      }
+      if (parsed.compareUrl) {
+        console.log(`Compare diff : ${parsed.compareUrl}`);
+      }
       if (parsed.releaseUrl) {
         console.log(`Release notes: ${parsed.releaseUrl}`);
       }

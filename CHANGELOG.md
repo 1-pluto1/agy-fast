@@ -15,16 +15,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Rejected `apply_edits` file writes and `verify.cwd` targets that escape workspace `cwd` (including `../`, out-of-workspace absolute paths, and symlink/directory-symlink escapes) by default with `0` files modified, while preserving in-workspace symlinks and `..hidden` filenames and supporting explicit opt-out via `AGY_FAST_ALLOW_OUTSIDE_CWD=1` (`0 B` MCP schema cost).
   - Explicitly instructed agents in `rules/AGENTS.md` and `mcp-config --rules` never to invoke `apply_edits` (or write-side `run_checks`) during read-only Plan Mode.
 
+- **Anti-tag-hijacking, `SHA256SUMS.txt` integrity checks, SLSA provenance & pinned Action SHAs (`src/utils/updater-core.ts`, `scripts/install.mjs`, `.github/workflows/release.yml`, `.github/workflows/ci.yml`, `SECURITY.md`, `CONTRIBUTING.md`)**
+  - Fixed annotated-tag commit SHA peeling (`git ls-remote --tags` + `^{}` resolution in `pickLatestSemverTag`), persisted `knownTagCommits` in `update-state.json` to hard-refuse force re-tagged / hijacked release tags (even under `--force`), verified cloned `stagingDir` `HEAD` equals the observed commit SHA (blocking fetch-time TOCTOU hijacking), verified GitHub Release `SHA256SUMS.txt` digests via constant-time `timingSafeEqual` (with strict opt-in `AGY_FAST_REQUIRE_CHECKSUMS=1`), and printed target commit SHA + GitHub compare diff URL in `update --prompt` / `update --check`.
+  - Pinned all GitHub Actions in `ci.yml` and `release.yml` to immutable 40-char commit SHAs, enforced `package-lock.json` and `SERVER_VERSION` parity in `release.yml`, added `SHA256SUMS.txt` release assets + `actions/attest-build-provenance` SLSA attestations, added an opt-in zero-token npm OIDC `--provenance` publish job (`vars.NPM_TRUSTED_PUBLISHING == 'true'`), and expanded `SECURITY.md` with a 2-minute independent supply-chain audit guide.
+
 ### Documentation
 
-- **Transparent trade-offs & security boundaries (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`)**
-  - Clarified that while Antigravity's Git/filesystem modified-files list and Git diff viewer work normally, `apply_edits` writes via the external MCP Node process and does not attach to built-in `edit_file` per-step inline diff cards or tool-level checkpoints; explicitly noted `quick_outline` is a zero-dep regex/lexical heuristic index (not a full AST/LSP); and added a candid trade-offs FAQ covering least-privilege read-only mode (`--tools batch_search,quick_outline,read_slices`), `--project` per-repo installation for non-coding chat hygiene, and `notify`-by-default update security.
+- **Transparent trade-offs, security boundaries & 628-session Prompt Cache alignment audit (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`, `docs/ANALYSIS_REPORT*.md`)**
+  - Clarified that while Antigravity's Git/filesystem modified-files list and Git diff viewer work normally, `apply_edits` writes via the external MCP Node process and does not attach to built-in `edit_file` per-step inline diff cards or tool-level checkpoints; explicitly noted `quick_outline` is a zero-dep regex/lexical heuristic index (not a full AST/LSP); added a candid trade-offs FAQ covering least-privilege read-only mode (`--tools batch_search,quick_outline,read_slices`), `--project` per-repo installation for non-coding chat hygiene, and `notify`-by-default update security; and added 628-session Prompt Cache prefix alignment tables (including parallel image + text turns).
 
 ### 简体中文摘要（Unreleased）
 
+- **防 Tag 劫持、SHA-256 校验与供应链防线加固**：修复 annotated tag `^{}` 剥离获取真实 commit SHA，持久化 `knownTagCommits` 强制拦截同版本号 tag 被 force re-tag / 劫持（含 `--force`）及克隆期 TOCTOU 替换；更新器支持校验 Release 附带的 `SHA256SUMS.txt`（可通过 `AGY_FAST_REQUIRE_CHECKSUMS=1` 开启严格强制模式），并在 `update --prompt` / `--check` 展示目标 commit SHA 与 GitHub compare diff 链接；CI/Release 工作流将全部 Action 锁定为 40 位 commit SHA，发版自动产出 `SHA256SUMS.txt`、SLSA 构建溯源证明（`attest-build-provenance`）并预留零 token npm OIDC `--provenance` 发布任务；`SECURITY.md` 补充 2 分钟独立自查手册。
 - **默认改为 `notify` 仅提醒更新（消除静默热更新供应链风险）**：将后台更新默认模式由 `auto` 调整为 `notify`，默认仅检测 GitHub Release 标签并展示一次性提示、绝不静默替换本机 `dist/*.mjs` 或规则文件；如需自动更新可显式运行 `config --auto-update auto`（已有显式配置不受影响）。
 - **`apply_edits` 默认工作区 `cwd` 写边界护栏与 Plan Mode 约束**：默认拦截越出工作区 `cwd` 的文件写入与 `verify.cwd`（含 `../`、工作区外绝对路径与软链接/目录软链接逃逸，`0` 文件改动；确需跨工作区写入可显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`，`0 B` Schema 成本），并在规则中明示只读 Plan Mode 禁用写工具。
-- **三语 README 诚实化修订与已知权衡专节**：如实区分 Git/文件列表感知与原生 `edit_file` 工具步级检查点差异、标明 `quick_outline` 为零依赖正则/词法启发式索引（非 AST/LSP），并补充最小权限只读模式（`--tools batch_search,quick_outline,read_slices`）与 `--project` 按项目安装建议。
+- **三语 README 诚实化修订、已知权衡专节与 628 会话 Cache 对齐实测表**：如实区分 Git/文件列表感知与原生 `edit_file` 工具步级检查点差异、标明 `quick_outline` 为零依赖正则/词法启发式索引（非 AST/LSP），补充最小权限只读模式（`--tools batch_search,quick_outline,read_slices`）、`--project` 按项目安装建议与 628 会话（含图+文并行）Prompt Cache 前缀对齐实测表。
 
 ---
 

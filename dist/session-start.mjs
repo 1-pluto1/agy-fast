@@ -1842,6 +1842,7 @@ function compareSemver(a, b) {
   }
   return 0;
 }
+var MAX_CHECKSUMS_BYTES = 64 * 1024;
 function parseAutoUpdateMode(raw) {
   if (!raw) return null;
   const norm = raw.trim().toLowerCase();

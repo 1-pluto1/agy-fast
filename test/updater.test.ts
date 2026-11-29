@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
+  buildGithubCompareUrl,
   buildGithubReleaseUrl,
   clearSkippedVersion,
   compareSemver,
   consumeSnapshotUpdateNotice,
   detectInstallKind,
+  detectTagHijack,
   extractGithubSlug,
   fetchLatestRemoteVersion,
   getHomeDir,
   getUpdaterPaths,
+  parseSha256Sums,
   pickLatestSemverTag,
   readInstalledVersion,
   readUpdateState,
@@ -25,6 +29,7 @@ import {
   UPDATER_OPTIONAL_FILES,
   UPDATER_RUNTIME_FILES,
   validateRepoUrl,
+  verifyStagedChecksums,
   verifyStagedPlugin,
   writeUpdateState,
 } from "../src/utils/updater-core.js";
@@ -1292,5 +1297,187 @@ rl.on("line", (line) => {
       getUpdaterPaths(envBase, path.join(linkParent, "future-plugin")).stateFile,
       getUpdaterPaths(envBase, path.join(realParent, "future-plugin")).stateFile,
     );
+  });
+
+  it("defends against release tag hijacking, peels annotated tag commit SHAs, and verifies SHA256SUMS.txt", async () => {
+    // 1. pickLatestSemverTag peels annotated ^{} tags to their true commit SHA
+    const peeled = pickLatestSemverTag(
+      [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v0.2.0",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb refs/tags/v0.2.0^{}",
+      ].join("\n"),
+    );
+    assert.deepEqual(peeled, {
+      tag: "v0.2.0",
+      version: "0.2.0",
+      commitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    });
+
+    // 2. buildGithubCompareUrl formats compare diff links cleanly
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.2", "v0.3.3"),
+      "https://github.com/INK-Q/agy-fast/compare/v0.3.2...v0.3.3",
+    );
+    assert.equal(
+      buildGithubCompareUrl("https://github.com/INK-Q/agy-fast.git", "0.3.3", "v0.3.3"),
+      undefined,
+    );
+
+    // 3. detectTagHijack unit checks
+    const shaA = "1111111111111111111111111111111111111111";
+    const shaB = "2222222222222222222222222222222222222222";
+    assert.equal(detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaA), null);
+    assert.match(
+      detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaB) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+
+    // 4. End-to-end live tag hijack (force re-tag) is refused even under force: true
+    const hijackBare = path.join(rootTmp, "hijack-origin.git");
+    const hijackWork = path.join(rootTmp, "hijack-work");
+    await fs.mkdir(hijackBare, { recursive: true });
+    await fs.mkdir(hijackWork, { recursive: true });
+    git(hijackBare, ["init", "--bare"]);
+    const hijackRepoUrl = pathToFileURL(hijackBare).href;
+
+    git(hijackWork, ["init", "-b", "main"]);
+    git(hijackWork, ["config", "user.email", "test@example.com"]);
+    git(hijackWork, ["config", "user.name", "Test"]);
+    git(hijackWork, ["remote", "add", "origin", hijackRepoUrl]);
+
+    await copyRuntimeFixture(hijackWork, "0.5.0", "legit-0.5.0");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "release v0.5.0"]);
+    git(hijackWork, ["tag", "-a", "v0.5.0", "-m", "v0.5.0"]);
+    git(hijackWork, ["push", "origin", "main", "--tags"]);
+    const legitCommit = git(hijackWork, ["rev-parse", "HEAD"]).trim();
+
+    const targetPlugin = path.join(rootTmp, "hijack-home", ".gemini", "config", "plugins", "agy-fast");
+    const targetCache = path.join(rootTmp, "hijack-home", ".gemini", "cache", "agy-fast");
+    await copyRuntimeFixture(targetPlugin, "0.2.0", "installed-0.2.0");
+    const hijackEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: path.join(rootTmp, "hijack-home"),
+      USERPROFILE: path.join(rootTmp, "hijack-home"),
+      AGY_FAST_CACHE_DIR: targetCache,
+      AGY_FAST_REPO: hijackRepoUrl,
+    };
+
+    // First observation records pinned commit SHA for v0.5.0
+    const check1 = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      checkOnly: true,
+      env: hijackEnv,
+    });
+    assert.equal(check1.status, "available");
+    assert.equal(check1.commitSha, legitCommit);
+    const pinnedState = await readUpdateState(hijackEnv, targetPlugin);
+    assert.equal(pinnedState.knownTagCommits?.["v0.5.0"], legitCommit);
+
+    // Build valid SHA256SUMS.txt for legit v0.5.0 before hijacking
+    const sumLines = [
+      "# agy-fast release checksums",
+      "# tag: v0.5.0",
+      `# commit: ${legitCommit}`,
+    ];
+    for (const rel of UPDATER_RUNTIME_FILES) {
+      const digest = crypto
+        .createHash("sha256")
+        .update(await fs.readFile(path.join(hijackWork, rel)))
+        .digest("hex");
+      sumLines.push(`${digest}  ${rel}`);
+    }
+    const validSums = `${sumLines.join("\n")}\n`;
+
+    // Verify parseSha256Sums & verifyStagedChecksums guards
+    assert.throws(() => parseSha256Sums(`${"a".repeat(64)}  ../escape.js\n`), /Unsafe relative path/);
+    const okSums = await verifyStagedChecksums(hijackWork, validSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(okSums.ok, true);
+    assert.equal(okSums.verifiedCount, UPDATER_RUNTIME_FILES.length);
+
+    const badCommitSums = await verifyStagedChecksums(hijackWork, validSums, {
+      tag: "v0.5.0",
+      commitSha: shaB,
+    });
+    assert.equal(badCommitSums.ok, false);
+    assert.match(badCommitSums.reason ?? "", /commit mismatch/i);
+
+    const missingFileSums = validSums
+      .split("\n")
+      .filter((l) => !l.endsWith("dist/mcp-server.mjs"))
+      .join("\n");
+    const missRes = await verifyStagedChecksums(hijackWork, missingFileSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(missRes.ok, false);
+    assert.match(missRes.reason ?? "", /missing required runtime file: dist\/mcp-server\.mjs/i);
+
+    const tamperedSums = validSums.replace(
+      /^[0-9a-f]{64}  dist\/mcp-server\.mjs$/m,
+      `${"0".repeat(64)}  dist/mcp-server.mjs`,
+    );
+    const tamperRes = await verifyStagedChecksums(hijackWork, tamperedSums, {
+      tag: "v0.5.0",
+      commitSha: legitCommit,
+    });
+    assert.equal(tamperRes.ok, false);
+    assert.match(tamperRes.reason ?? "", /checksum mismatch for dist\/mcp-server\.mjs/i);
+
+    // Live runPluginUpdate with tampered checksums refuses update; valid checksums succeeds
+    const liveTamper = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: hijackEnv,
+      checksumsText: tamperedSums,
+    });
+    assert.equal(liveTamper.status, "error");
+    assert.match(liveTamper.message, /checksum mismatch/i);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // AGY_FAST_REQUIRE_CHECKSUMS=1 refuses when no GitHub release checksums asset is available
+    const requireMissing = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      env: { ...hijackEnv, AGY_FAST_REQUIRE_CHECKSUMS: "1" },
+    });
+    assert.equal(requireMissing.status, "error");
+    assert.match(requireMissing.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
+
+    // Valid checksums pass end-to-end on a separate copy and set checksumVerified: true
+    const validTargetPlugin = path.join(rootTmp, "hijack-valid-home", ".gemini", "config", "plugins", "agy-fast");
+    await copyRuntimeFixture(validTargetPlugin, "0.2.0", "installed-0.2.0");
+    const validUpd = await runPluginUpdate({
+      pluginDir: validTargetPlugin,
+      env: {
+        ...hijackEnv,
+        HOME: path.join(rootTmp, "hijack-valid-home"),
+        USERPROFILE: path.join(rootTmp, "hijack-valid-home"),
+        AGY_FAST_CACHE_DIR: path.join(rootTmp, "hijack-valid-home", ".gemini", "cache", "agy-fast"),
+      },
+      checksumsText: validSums,
+    });
+    assert.equal(validUpd.status, "updated");
+    assert.equal(validUpd.checksumVerified, true);
+    assert.match(validUpd.message, /SHA-256 verified/);
+    assert.equal(await readInstalledVersion(validTargetPlugin), "0.5.0");
+
+    // Now force-move v0.5.0 to a new malicious commit -> updater refuses BOTH normal & force updates
+    await fs.writeFile(path.join(hijackWork, "rules", "AGENTS.md"), "# hijacked rules\n", "utf8");
+    git(hijackWork, ["add", "."]);
+    git(hijackWork, ["commit", "-m", "hijacked commit"]);
+    git(hijackWork, ["tag", "-fa", "v0.5.0", "-m", "hijacked v0.5.0"]);
+    git(hijackWork, ["push", "-f", "origin", "refs/tags/v0.5.0"]);
+
+    const hijackedCheck = await runPluginUpdate({
+      pluginDir: targetPlugin,
+      force: true,
+      env: hijackEnv,
+    });
+    assert.equal(hijackedCheck.status, "error");
+    assert.match(hijackedCheck.message, /possible tag hijack or force re-tag/i);
+    assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
   });
 });
