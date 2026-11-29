@@ -2269,12 +2269,12 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
   }
   if (enabled.has("apply_edits")) {
     bullets.push(
-      "- **Safe multi-file edits**: Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, and keep inline `verify` commands fast (<45s; `verifyTimeoutSec` max `150`s).",
+      "- **Safe multi-file edits**: Use `create` XOR `hunks` per entry; omit `startLine`/`endLine` on unique code blocks (unique drifts `<=50` lines auto-recover); pass `bestEffort: true` when touching >=3 files so one mismatch does not roll back valid edits, pass `diff: true` for compact `+-2`-line diffs when helpful, and keep inline `verify` commands fast (<=45s; `verifyTimeoutSec` max `150`s).",
     );
   }
   if (enabled.has("run_checks")) {
     bullets.push(
-      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell; default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
+      "- **Use `run_checks` for >=2 commands**: Keep single lightweight commands in the native shell (or use `run_checks` when 1 command emits >10 KB noisy logs); default to `outputMode: \"compact\"` (use `\"full\"` only when passing stdout is needed) and stay within the shared `150`s MCP budget.",
     );
   }
   if (enabled.has("batch_search") || enabled.has("apply_edits") || enabled.has("run_checks")) {
@@ -2294,11 +2294,13 @@ function renderGenericRulesTemplate(selectedTools, mcpEntryPosix) {
     .filter(([tool]) => enabled.has(tool))
     .map(([, sub]) => sub);
   if (cliSubcmds.length > 0) {
-    const fileFlagNote = enabled.has("apply_edits")
-      ? "; supports `--from-file`/`--file <json>` for JSON payloads"
-      : "";
+    const cliNotes = [];
+    if (enabled.has("batch_search")) {
+      cliNotes.push("put per-query modifiers before each query");
+    }
+    cliNotes.push("supports `--from-file`/`--file <json>` for JSON payloads");
     bullets.push(
-      `- **CLI fallback for subagents/scripts**: Invoke \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (put per-query modifiers before each query${fileFlagNote}).`,
+      `- **CLI fallback for subagents/scripts**: Invoke \`node "${escapePosixDoubleQuoted(mcpEntryPosix)}" --cli <${cliSubcmds.join("|")}> ...\` (${cliNotes.join("; ")}).`,
     );
   }
 

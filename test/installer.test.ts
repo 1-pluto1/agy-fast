@@ -238,6 +238,12 @@ describe("installer", () => {
     // Must guard exit so `irm ... | iex` does not close the user's interactive terminal
     assert.match(ps1, /if \(\$__agyFastWasFile\)\s*\{[\s\S]*exit \$__agyFastFinalExit/);
     assert.match(ps1, /System\.Collections\.Generic\.List\[string\]/);
+    // Forward mcp/mcp-config, never fall back to CWD under irm | iex, and verify plugin identity
+    assert.match(ps1, /"mcp"/);
+    assert.match(ps1, /"mcp-config"/);
+    assert.doesNotMatch(ps1, /Get-Location/);
+    assert.match(ps1, /ConvertFrom-Json/);
+    assert.match(ps1, /\$manifestObj\.name\s+-eq\s+"agy-fast"/);
   });
 
   it("protects source repo across symlink/case variants, rejects ancestors and non-plugin dirs, and handles empty/symlink targets safely", async () => {

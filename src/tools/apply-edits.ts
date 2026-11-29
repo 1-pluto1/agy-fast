@@ -2193,7 +2193,7 @@ export async function runApplyEdits(
         summaryLines,
         noOpCount,
         dryRun: Boolean(input.dryRun),
-        verifySkipped: Boolean(!input.dryRun && input.verify),
+        verifySkipped: Boolean(!input.dryRun && validatedVerify),
         maxBytes: DEFAULT_INLINE_MAX_BYTES,
       }),
       isError: true,
