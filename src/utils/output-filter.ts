@@ -468,7 +468,7 @@ const ROOT_CAUSE_HEADER_PATTERN =
   /(?:^\s*(?:description|action):|caused by:|application failed to start|⎯\s*failed tests|compilation error|^={3,}\s*(?:FAILURES|ERRORS)\s*={3,}\s*$)/i;
 
 const PYTEST_ROOT_CAUSE_LINE_PATTERN =
-  /^E\s{2,}(?:assert\b|[A-Za-z_][\w.]*(?:Error|Exception)\b)/;
+  /^E\s{2,}(?:assert\b|(?:[A-Za-z_][\w.]*)?(?:Error|Exception)(?:Group)?\b)/;
 
 function isRootCauseHeaderLine(line: string): boolean {
   return (
@@ -521,7 +521,7 @@ const MONOREPO_PREFIX_PATTERN =
 // Pytest verbose passing node lines (including spaced/single-nested `[...]` params)
 // and per-file passing dot-progress lines (no `F`/`E`/`x`/`s` failure markers)
 const PYTEST_VERBOSE_PASS_PATTERN =
-  /^\S+\.py::[^\s\[]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?\s+PASSED(?:\s+\[\s*\d+%\])?$/;
+  /^(?:[A-Za-z]:)?[^\s:]+\.py::[^\s\[]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\])?\s+PASSED(?:\s+\[\s*\d+%\])?$/;
 const PYTEST_DOT_PASS_PATTERN = /^\S+\.py\s+\.+(?:\s+\[\s*\d+%\])?$/;
 
 const GREEN_BUILD_OR_PASS_PATTERNS: RegExp[] = [

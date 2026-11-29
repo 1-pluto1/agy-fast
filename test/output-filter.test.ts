@@ -742,6 +742,7 @@ describe("output-filter", () => {
       stdout: [
         "tests/test_api.py::test_parse[hello world] PASSED [ 10%]",
         "tests/test_api.py::TestSuite::test_ok[a b c] PASSED [ 20%]",
+        "C:\\repo\\tests\\test_a.py::TestCls::test_ok[a b] PASSED [ 25%]",
         "tests/test_error_handling.py::test_timeout[items=[1, 2]] PASSED [ 30%]",
         "tests/test_ok.py::test_basic PASSED [ 40%]",
         "tests/test_api.py::test_parse[hello world] FAILED - expected PASSED",
@@ -753,7 +754,7 @@ describe("output-filter", () => {
       timedOut: false,
       maxChars: 2000,
     });
-    assert.equal(verboseMeta.collapsedLines, 4);
+    assert.equal(verboseMeta.collapsedLines, 5);
     assert.match(verboseMeta.text, /test_parse\[hello world\] FAILED - expected PASSED/);
     assert.match(verboseMeta.text, /FAILED tests\/test_api\.py::test_parse\[bad\]/);
 
@@ -779,9 +780,12 @@ describe("output-filter", () => {
     assert.match(dotMeta.text, /test_mixed\.py \.\.F\./);
     assert.match(dotMeta.text, /test_err\.py \.E/);
 
-    // 3. Tight budget keeps generalized pytest root-cause headers (assert, builtin, dotted, custom *Error/*Exception)
+    // 3. Tight budget keeps generalized pytest root-cause headers (assert, builtin, bare Error/Exception/ExceptionGroup, dotted, custom *Error/*Exception)
     for (const rootLine of [
       "E       assert 1 == 2",
+      "E   Exception: boom",
+      "E   Error: failed",
+      "E   ExceptionGroup: multiple failures",
       "E   FileNotFoundError: missing.json",
       "E   pydantic.ValidationError: 1 validation issue",
       "E   CustomDomainError: bad state",
@@ -805,36 +809,65 @@ describe("output-filter", () => {
       assert.match(tightRoot.text, /FAILED tests\/test_auth\.py::test_token/);
     }
 
-    // 4. Lowercase prose starting with `e  assert` is NOT promoted as a pytest E root-cause header
-    const lowerE = formatCompactCommandOutputWithMeta({
+    // 4. Lowercase prose (`e  assert`) and non-exception `E   ...` detail lines are NOT promoted as root-cause headers
+    for (const nonRoot of [
+      "e   assert lowercase prose should not capture block",
+      "E   my_error_var = 1",
+      "E   +  where x = 42",
+    ]) {
+      const nonRootRes = formatCompactCommandOutputWithMeta({
+        stdout: [
+          ...Array.from({ length: 12 }, (_, i) => `setup detail ${i} ${"s".repeat(30)}`),
+          nonRoot,
+          ...Array.from({ length: 15 }, (_, i) => `filler line ${i} ${"x".repeat(40)}`),
+          "E   ValueError: real uppercase pytest error",
+          ...Array.from({ length: 20 }, (_, i) => `tail line ${i}`),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 1,
+        timedOut: false,
+        maxChars: 550,
+      });
+      assert.ok(!nonRootRes.text.includes(nonRoot), `Unexpectedly promoted non-root line: ${nonRoot}\n${nonRootRes.text}`);
+      assert.match(nonRootRes.text, /E\s+ValueError: real uppercase pytest error/);
+    }
+    // `E   error = 1` matches generic `\berror\b` (keeps only i-1..i+1), NOT root-cause header (which expands to i+8)
+    const lowerErrorAssign = formatCompactCommandOutputWithMeta({
       stdout: [
-        "e   assert lowercase prose should not capture block",
-        ...Array.from({ length: 10 }, (_, i) => `filler line ${i} ${"x".repeat(40)}`),
-        "E   ValueError: real uppercase pytest error",
-        ...Array.from({ length: 20 }, (_, i) => `tail line ${i}`),
+        ...Array.from({ length: 12 }, (_, i) => `setup detail ${i} ${"s".repeat(20)}`),
+        "E   error = 1",
+        ...Array.from({ length: 12 }, (_, i) => `after_lower_err_${i} ${"n".repeat(25)}`),
+        ...Array.from({ length: 40 }, (_, i) => `tail line ${i} ${"t".repeat(20)}`),
       ].join("\n"),
       stderr: "",
       exitCode: 1,
       timedOut: false,
-      maxChars: 500,
+      maxChars: 1200,
     });
-    assert.doesNotMatch(lowerE.text, /e\s+assert lowercase prose/);
-    assert.match(lowerE.text, /E\s+ValueError: real uppercase pytest error/);
+    assert.ok(
+      !lowerErrorAssign.text.includes("after_lower_err_5"),
+      `Lowercase error assignment should not trigger +8 root-cause block:\n${lowerErrorAssign.text}`,
+    );
 
-    // 5. Adversarial unbalanced bracket line stays strictly linear-time
-    const start = performance.now();
-    const adv = formatCompactCommandOutputWithMeta({
-      stdout: [
-        `tests/test_adv.py::test_x[${"[a".repeat(15_000)} PASSED`,
-        ...Array.from({ length: 16 }, (_, i) => `adv tail ${i}`),
-      ].join("\n"),
-      stderr: "",
-      exitCode: 1,
-      timedOut: false,
-      maxChars: 1000,
-    });
-    const elapsedMs = performance.now() - start;
-    assert.ok(elapsedMs < 200, `Expected linear-time < 200ms, took ${elapsedMs.toFixed(1)}ms`);
-    assert.equal(adv.collapsedLines, 0);
+    // 5. Adversarial unbalanced bracket & repeated `.py::` lines stay strictly linear-time
+    for (const advLine of [
+      `tests/test_adv.py::test_x[${"[a".repeat(15_000)} PASSED`,
+      `${"a.py::".repeat(8_000)} FAIL`,
+    ]) {
+      const start = performance.now();
+      const adv = formatCompactCommandOutputWithMeta({
+        stdout: [
+          advLine,
+          ...Array.from({ length: 16 }, (_, i) => `adv tail ${i}`),
+        ].join("\n"),
+        stderr: "",
+        exitCode: 1,
+        timedOut: false,
+        maxChars: 1000,
+      });
+      const elapsedMs = performance.now() - start;
+      assert.ok(elapsedMs < 150, `Expected linear-time < 150ms, took ${elapsedMs.toFixed(1)}ms`);
+      assert.equal(adv.collapsedLines, 0);
+    }
   });
 });
