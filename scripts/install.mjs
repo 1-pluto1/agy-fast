@@ -52,6 +52,8 @@ const OPTIONAL_DOC_FILES = [
   "CHANGELOG.md",
   "docs/ANALYSIS_REPORT.md",
   "docs/ANALYSIS_REPORT.zh-CN.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
 ];
 
 function getHomeDir() {
@@ -1150,6 +1152,10 @@ const STORAGE_STALE_DAYS = 60;
 const STORAGE_WARN_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const STORAGE_SCAN_BUDGET_MS = 2500;
 const STORAGE_STAT_CONCURRENCY = 16;
+// Verified on Antigravity Desktop v2.34-v2.36 / CLI v1.5.x (rules.go:736)
+const ANTIGRAVITY_RULE_CAP_BYTES = 24_000;
+const ANTIGRAVITY_RULE_NEAR_CAP_BYTES = 20_000;
+const HOST_HYGIENE_SCAN_BUDGET_MS = 1000;
 
 function formatByteSize(bytes) {
   if (bytes >= 1024 * 1024 * 1024) {
@@ -1359,6 +1365,160 @@ async function inspectLocalAntigravityStorage() {
   };
 }
 
+async function inspectHostContextHygiene(workspaceDir = process.cwd()) {
+  const deadlineMs = Date.now() + HOST_HYGIENE_SCAN_BUDGET_MS;
+  const home = getHomeDir();
+  const geminiRoot = process.env.GEMINI_HOME?.trim()
+    ? path.resolve(expandHomePath(process.env.GEMINI_HOME.trim()))
+    : path.join(home, ".gemini");
+
+  // 1. Check workspace & global rule files against Antigravity 24,000 B cap
+  //    (verified on Desktop v2.34-v2.36 / CLI v1.5.x, rules.go:736)
+  const ruleCandidates = [];
+  const resolvedWs = workspaceDir ? path.resolve(workspaceDir) : "";
+  const isWsHome =
+    !resolvedWs ||
+    toComparePath(await canonicalizeExistingPath(resolvedWs)) ===
+      toComparePath(await canonicalizeExistingPath(home));
+  if (resolvedWs && !isWsHome) {
+    for (const rel of ["AGENTS.md", "GEMINI.md", "CLAUDE.md"]) {
+      ruleCandidates.push({ label: rel, filePath: path.join(resolvedWs, rel) });
+    }
+    for (const relDir of [
+      path.join(".agent", "rules"),
+      path.join(".agents", "rules"),
+      path.join(".gemini", "rules"),
+    ]) {
+      if (Date.now() >= deadlineMs) break;
+      try {
+        const entries = await fs.readdir(path.join(resolvedWs, relDir), {
+          withFileTypes: true,
+        });
+        for (const ent of entries
+          .filter((e) => e.isFile() && /\.md$/i.test(e.name))
+          .slice(0, 16)) {
+          ruleCandidates.push({
+            label: `${relDir.replace(/\\/g, "/")}/${ent.name}`,
+            filePath: path.join(resolvedWs, relDir, ent.name),
+          });
+        }
+      } catch {
+        // Optional rules dir
+      }
+    }
+  }
+  for (const globalName of ["AGENTS.md", "GEMINI.md"]) {
+    ruleCandidates.push({
+      label: `~/.gemini/${globalName}`,
+      filePath: path.join(geminiRoot, globalName),
+    });
+  }
+
+  const oversizedRules = [];
+  const nearCapRules = [];
+  const seenRulePaths = new Set();
+  for (const cand of ruleCandidates) {
+    if (Date.now() >= deadlineMs) break;
+    const key = toComparePath(await canonicalizeExistingPath(cand.filePath));
+    if (seenRulePaths.has(key)) continue;
+    seenRulePaths.add(key);
+    try {
+      const st = await fs.stat(cand.filePath);
+      if (!st.isFile()) continue;
+      if (st.size > ANTIGRAVITY_RULE_CAP_BYTES) {
+        oversizedRules.push({
+          label: cand.label,
+          bytes: st.size,
+          truncatedBytes: st.size - ANTIGRAVITY_RULE_CAP_BYTES,
+        });
+      } else if (st.size >= ANTIGRAVITY_RULE_NEAR_CAP_BYTES) {
+        nearCapRules.push({ label: cand.label, bytes: st.size });
+      }
+    } catch {
+      // File absent
+    }
+  }
+  oversizedRules.sort((a, b) => b.bytes - a.bytes);
+  nearCapRules.sort((a, b) => b.bytes - a.bytes);
+
+  // 2. Inspect MCP schema directories on Desktop & CLI and flag disabled-plugin residues
+  const hostCfg =
+    (await readJsonSafe(path.join(geminiRoot, "config", "config.json"))) || {};
+  const disabledPlugins = new Set();
+  if (hostCfg.plugins && typeof hostCfg.plugins === "object") {
+    for (const [pluginId, meta] of Object.entries(hostCfg.plugins)) {
+      if (meta && typeof meta === "object" && meta.enabled === false) {
+        disabledPlugins.add(pluginId.toLowerCase());
+      }
+    }
+  }
+
+  const mcpSurfaces = [];
+  const staleDisabledMcp = [];
+  for (const surface of [
+    { label: "Desktop", dir: path.join(geminiRoot, "antigravity", "mcp") },
+    { label: "CLI", dir: path.join(geminiRoot, "antigravity-cli", "mcp") },
+  ]) {
+    if (Date.now() >= deadlineMs) break;
+    try {
+      const serverEntries = await fs.readdir(surface.dir, { withFileTypes: true });
+      let serverCount = 0;
+      let totalBytes = 0;
+      for (const srv of serverEntries) {
+        if (!srv.isDirectory()) continue;
+        serverCount += 1;
+        let srvBytes = 0;
+        let srvFiles = 0;
+        try {
+          const files = await fs.readdir(path.join(surface.dir, srv.name), {
+            withFileTypes: true,
+          });
+          for (const f of files) {
+            if (!f.isFile()) continue;
+            const st = await fs.stat(path.join(surface.dir, srv.name, f.name)).catch(() => null);
+            if (st) {
+              srvBytes += st.size;
+              srvFiles += 1;
+            }
+          }
+        } catch {
+          // Ignore unreadable server dir
+        }
+        totalBytes += srvBytes;
+        const lowerSrv = srv.name.toLowerCase();
+        for (const disabledId of disabledPlugins) {
+          if (
+            srvBytes > 0 &&
+            (lowerSrv === disabledId || lowerSrv.startsWith(`${disabledId}_`))
+          ) {
+            staleDisabledMcp.push({
+              surface: surface.label,
+              serverDir: srv.name,
+              pluginId: disabledId,
+              bytes: srvBytes,
+              files: srvFiles,
+            });
+            break;
+          }
+        }
+      }
+      if (serverCount > 0 || totalBytes > 0) {
+        mcpSurfaces.push({ label: surface.label, serverCount, totalBytes });
+      }
+    } catch {
+      // Surface mcp dir absent
+    }
+  }
+
+  return {
+    ruleCapBytes: ANTIGRAVITY_RULE_CAP_BYTES,
+    oversizedRules,
+    nearCapRules,
+    mcpSurfaces,
+    staleDisabledMcp,
+  };
+}
+
 async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   const nodeVer = checkNodeVersion();
   const hasRg = hasCommand("rg", ["--version"]);
@@ -1376,6 +1536,7 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
     hookBytes: null,
     agyValidated: null,
     localStorage: null,
+    hostHygiene: null,
   };
 
   if (!exists) {
@@ -1468,6 +1629,9 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
   report.isolatedProfiles = isolatedProfiles;
   report.localStorage = doctorOpts.checkStorage
     ? await inspectLocalAntigravityStorage()
+    : null;
+  report.hostHygiene = doctorOpts.checkHygiene
+    ? await inspectHostContextHygiene(doctorOpts.workspaceDir || process.cwd())
     : null;
 
   const missingTools = EXPECTED_MCP_TOOLS.filter((t) => !mcpCheck.tools.includes(t));
@@ -1588,6 +1752,45 @@ async function runDoctor(targetDir, quiet = false, doctorOpts = {}) {
         console.log(
           "      Tip: archive or prune old local Antigravity conversations/brain sessions (e.g. ~/.gemini/antigravity* or custom GEMINI_HOME) periodically to keep disk & benchmark scans lean (read-only notice; agy-fast never deletes your history).",
         );
+      }
+    }
+    const hyg = report.hostHygiene;
+    if (hyg) {
+      if (hyg.oversizedRules.length > 0) {
+        const items = hyg.oversizedRules
+          .slice(0, 4)
+          .map(
+            (r) =>
+              `${r.label} (${formatByteSize(r.bytes)}, -${formatByteSize(r.truncatedBytes)} truncated)`,
+          )
+          .join("; ");
+        console.log(
+          `  - Rule cap    : WARNING (>24,000 B silent truncation on Antigravity Desktop v2.34-v2.36 / CLI v1.5.x): ${items}`,
+        );
+        console.log(
+          "      Tip: keep rule files <=24,000 B or split detail into on-demand skills/docs so rules.go does not silently drop tail rules.",
+        );
+      } else if (hyg.nearCapRules.length > 0) {
+        const items = hyg.nearCapRules
+          .slice(0, 4)
+          .map((r) => `${r.label} (${formatByteSize(r.bytes)})`)
+          .join("; ");
+        console.log(
+          `  - Rule cap    : NEAR 24,000 B cap (Desktop v2.34-v2.36 / CLI v1.5.x): ${items}`,
+        );
+      }
+      if (hyg.mcpSurfaces.length > 0 || hyg.staleDisabledMcp.length > 0) {
+        const surfText = hyg.mcpSurfaces
+          .map((s) => `${s.label}: ${s.serverCount} server(s), ${formatByteSize(s.totalBytes)}`)
+          .join(" | ");
+        console.log(`  - MCP schemas : ${surfText || "none"}`);
+        if (hyg.staleDisabledMcp.length > 0) {
+          const staleText = hyg.staleDisabledMcp
+            .slice(0, 4)
+            .map((s) => `${s.surface}/${s.serverDir} (${formatByteSize(s.bytes)}, disabled plugin '${s.pluginId}')`)
+            .join("; ");
+          console.log(`      Notice: disabled plugin MCP schema residue found: ${staleText}`);
+        }
       }
     }
   }
@@ -2404,6 +2607,8 @@ async function main() {
       const { ok } = await runDoctor(opts.targetDir, opts.quiet, {
         checkIsolated,
         checkStorage: true,
+        checkHygiene: true,
+        workspaceDir: process.cwd(),
       });
       if (!ok) process.exitCode = 1;
       break;

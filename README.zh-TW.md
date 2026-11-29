@@ -20,7 +20,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
 [![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [更新日誌](CHANGELOG.md)
+[English](README.md) · [簡體中文](README.zh-CN.md) · 繁體中文 · [快速開始](#快速開始) · [實測資料](#實測資料) · [MCP 工具](#5-個核心-mcp-工具) · [效能分析報告](docs/ANALYSIS_REPORT.zh-CN.md) · [安全審批分析](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md) · [更新日誌](CHANGELOG.md)
 
 </div>
 
@@ -371,7 +371,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### `agy-fast` 會觸發自訂 Agent 4x 扣額或增加背景安全複審開銷嗎？為什麼極小任務沒呼叫 MCP 工具？
 - **不觸發 4x 自訂 Agent 扣額**：`agy-fast` **不含任何自訂 Agent**（`agents 0`），僅提供 5 個 MCP 工具、零審查的 `SessionStart` 鉤子與路由規則。
-- **將序列安全審查壓成 `1/N`**：在 Antigravity `v2.35+` / `v2.36+` 背景安全監控下，內建 `read_file` 屬白名單放行（0 次審查），而 MCP 工具、原生 `edit_file` / `write_file` 與 shell 指令每次都會序列觸發 `sir_flash_lite` 複核（約 `1.1–1.5 s`）。`agy-fast` 將 N 次編輯/檢查合併為 1 次 `apply_edits` 或 `run_checks`，同步將延遲、序列安全審查次數及誤升 Stage 3 的機率降為 `1/N`。
+- **將序列安全審查壓成 `1/N`（適用 Antigravity Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity 採用三級串聯安全審核（第一層本機白名單 `agy_tool_safety` `~15 µs` → 第二層雲端輕量 LLM `sir_flash_lite` `~1.1–1.5 s` → 高風險升級第三層 `severe_internal_risks_agy` `~5–6 s`）。內建 `read_file` 命中第一層本機白名單（0 次雲端審核），而**官方內建寫入／代理工具（`edit_file` / `write_file` / `webview_browser` / `invoke_subagent`）與 MCP 工具一樣**均在第一層標記為 `unsupported_tool` 並由第二層 `sir_flash_lite` 完整解析參數語意後放行。`agy-fast` 將 N 次編輯／檢查合併為 1 次 `apply_edits` 或 `run_checks`，同步將延遲、雲端審查次數與升級第三層風險壓成 `1/N`。完整脫敏實測見 [`docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md`](docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md)。
 - **小任務 vs 多檔案任務**：在僅 1–2 個檔案、5–6 次工具呼叫的極小任務裡，規則會主動留在免審 `read_file` 與原生單條工具上，主要靠 `SessionStart` 快照與並行讀取提速；多檔案、多查詢或跨處修改工作階段才會自動啟動 MCP 批次處理。
 
 ### 前端 / UI 開發者須知：`agy-fast` 會禁止主代理直接看截圖或設計稿嗎？

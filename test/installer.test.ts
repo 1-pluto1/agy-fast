@@ -1094,4 +1094,50 @@ describe("installer", () => {
       await fs.rm(stgHome, { recursive: true, force: true });
     }
   });
+
+  it("doctor surfaces >24,000 B rule-file silent truncation and disabled-plugin stale MCP schema residue", async () => {
+    const hygHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hygiene-home-"));
+    const hygWs = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-hygiene-ws-"));
+    try {
+      const env = { ...process.env, HOME: hygHome, USERPROFILE: hygHome };
+      execFileSync(process.execPath, [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"], {
+        env,
+        encoding: "utf8",
+      });
+
+      // Seed oversized workspace AGENTS.md (>24,000 B) and a disabled plugin with leftover Desktop MCP schemas
+      await fs.writeFile(path.join(hygWs, "AGENTS.md"), "x".repeat(26_000), "utf8");
+      const cfgDir = path.join(hygHome, ".gemini", "config");
+      await fs.mkdir(cfgDir, { recursive: true });
+      await fs.writeFile(
+        path.join(cfgDir, "config.json"),
+        JSON.stringify({ plugins: { context7: { enabled: false } } }),
+        "utf8",
+      );
+      const staleMcpDir = path.join(hygHome, ".gemini", "antigravity", "mcp", "context7_context7");
+      await fs.mkdir(staleMcpDir, { recursive: true });
+      await fs.writeFile(path.join(staleMcpDir, "query-docs.json"), "y".repeat(2048), "utf8");
+
+      const docOut = execFileSync(process.execPath, [INSTALL_SCRIPT, "doctor", "--no-acp"], {
+        cwd: hygWs,
+        env,
+        encoding: "utf8",
+      });
+      assert.match(docOut, /Rule cap\s+: WARNING \(>24,000 B silent truncation on Antigravity Desktop v2\.34-v2\.36 \/ CLI v1\.5\.x\): AGENTS\.md/);
+      assert.match(docOut, /MCP schemas\s+: Desktop: 1 server\(s\)/);
+      assert.match(docOut, /disabled plugin MCP schema residue found: Desktop\/context7_context7/);
+
+      // Hot-path install skips hygiene output and stays read-only
+      const instOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { cwd: hygWs, env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(instOut, /^\s*-\s*Rule cap\s*:/m);
+      assert.equal((await fs.stat(path.join(staleMcpDir, "query-docs.json"))).size, 2048);
+    } finally {
+      await fs.rm(hygHome, { recursive: true, force: true });
+      await fs.rm(hygWs, { recursive: true, force: true });
+    }
+  });
 });

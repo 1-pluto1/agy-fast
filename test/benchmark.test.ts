@@ -2788,4 +2788,104 @@ describe("benchmark analyzer & CLI", () => {
     assert.match(splitMd, /\| Long SSE turns \(>=60s \/ >=120s\) \| 2 \/ 1 \| 0 \/ 0 \| 2 \/ 1 \| - \|/);
     assert.match(splitMd, /\| Network\/SSE disconnect errors \| 2 \| 2 \| 2 \| - \|/);
   });
+
+  it("tracks Turn-1 baseline context, thinking-summary vs. hidden-thinking depth, solo UI turns, and compare --surfaces", async () => {
+    const mainSess: TranscriptStep[] = [
+      { type: "USER_INPUT", created_at: "2026-11-29T01:00:00Z", content: "audit" },
+      {
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-29T01:00:05Z",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 28_000,
+        cache_read_tokens: 0,
+        output_tokens: 500,
+        thinking: "Checking codebase structure...",
+        tool_calls: [{ id: "u1", name: "update_focus", args: { label: "Audit" } }],
+      },
+      { type: "GENERIC", tool_call_id: "u1", created_at: "2026-11-29T01:00:06Z", content: "OK" },
+      {
+        // Empty thinking summary YET high output_tokens vs tiny visible payload -> hidden thinking >= 200 tok
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-11-29T01:00:12Z",
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 1_000,
+        cache_read_tokens: 28_000,
+        output_tokens: 350,
+        response: "Done.",
+      },
+    ];
+    const m = analyzeTranscriptSessions([mainSess]);
+    assert.equal(m.firstTurnContextMedianTokens, 28_000);
+    assert.equal(m.firstTurnContextAvgTokens, 28_000);
+    assert.equal(m.emptyThinkingSummaryRatio, 0.5);
+    assert.equal(m.emptySummaryWithHiddenThinkingRatio, 1);
+    assert.ok(m.estimatedThinkingMedianTokens >= 300);
+    assert.equal(m.soloUiProgressTurns, 1);
+
+    const md = formatMetricsMarkdown(m);
+    assert.match(md, /Turn-1 main baseline context \(med \/ avg tokens\) \| 28,000 \/ 28,000/);
+    assert.match(md, /Thinking visibility vs\. depth/);
+    assert.match(md, /Solo UI-progress turns \(update_focus\/update_steps\) \| 1/);
+
+    // CLI compare --surfaces integration test with isolated GEMINI_HOME
+    const fakeGemini = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-surfaces-"));
+    try {
+      const deskLogDir = path.join(
+        fakeGemini,
+        "antigravity",
+        "brain",
+        "d1",
+        ".system_generated",
+        "logs",
+      );
+      const cliLogDir = path.join(
+        fakeGemini,
+        "antigravity-cli",
+        "brain",
+        "c1",
+        ".system_generated",
+        "logs",
+      );
+      await fs.mkdir(deskLogDir, { recursive: true });
+      await fs.mkdir(cliLogDir, { recursive: true });
+      await fs.writeFile(
+        path.join(deskLogDir, "transcript.jsonl"),
+        mainSess.map((s) => JSON.stringify(s)).join("\n") + "\n",
+        "utf8",
+      );
+      const cliSess: TranscriptStep[] = [
+        { type: "USER_INPUT", created_at: "2026-11-29T01:00:00Z", content: "audit" },
+        {
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-11-29T01:00:05Z",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 16_000,
+          cache_read_tokens: 0,
+          output_tokens: 450,
+          thinking: "Direct check",
+          response: "OK",
+        },
+      ];
+      await fs.writeFile(
+        path.join(cliLogDir, "transcript.jsonl"),
+        cliSess.map((s) => JSON.stringify(s)).join("\n") + "\n",
+        "utf8",
+      );
+
+      const { execFileSync } = await import("node:child_process");
+      const out = execFileSync(
+        process.execPath,
+        [path.resolve("dist/benchmark.mjs"), "compare", "--surfaces"],
+        {
+          env: { ...process.env, GEMINI_HOME: fakeGemini },
+          encoding: "utf8",
+        },
+      );
+      assert.match(out, /# Antigravity Surface Comparison \(Desktop 2\.0 vs CLI\)/);
+      assert.match(out, /\| Metric \| Desktop 2\.0 \| CLI \| Change \|/);
+      assert.match(out, /\| Turn-1 main baseline \(med tokens\) \| 28000 \| 16000 \|/);
+    } finally {
+      await fs.rm(fakeGemini, { recursive: true, force: true });
+    }
+  });
 });

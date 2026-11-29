@@ -341,7 +341,9 @@ var UPDATER_OPTIONAL_FILES = [
   "README.zh-TW.md",
   "CHANGELOG.md",
   "docs/ANALYSIS_REPORT.md",
-  "docs/ANALYSIS_REPORT.zh-CN.md"
+  "docs/ANALYSIS_REPORT.zh-CN.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md"
 ];
 var EAGER_MCP_TOOLS = [
   "batch_search",

@@ -37,6 +37,8 @@ export const UPDATER_OPTIONAL_FILES = [
   "CHANGELOG.md",
   "docs/ANALYSIS_REPORT.md",
   "docs/ANALYSIS_REPORT.zh-CN.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.md",
+  "docs/SAFETY_MONITOR_ANALYSIS.zh-CN.md",
 ] as const;
 
 export type AutoUpdateMode = "auto" | "notify" | "off";

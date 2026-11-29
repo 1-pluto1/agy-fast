@@ -20,7 +20,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
 [![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Quick Start](#quick-start) · [Benchmarks](#real-world-benchmarks) · [MCP Tools](#the-5-mcp-tools) · [Analysis Report](docs/ANALYSIS_REPORT.md) · [Changelog](CHANGELOG.md)
+English · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [Quick Start](#quick-start) · [Benchmarks](#real-world-benchmarks) · [MCP Tools](#the-5-mcp-tools) · [Analysis Report](docs/ANALYSIS_REPORT.md) · [Safety Review Analysis](docs/SAFETY_MONITOR_ANALYSIS.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -373,7 +373,7 @@ No — it complements them in a hybrid workflow. Built-in `read_file` is locally
 
 ### Does `agy-fast` trigger custom-agent 4x quota billing or extra safety-review overhead (and why weren't MCP tools used on a tiny task)?
 - **No 4x custom-agent multiplier**: `agy-fast` ships **zero custom agents** (`agents 0`)—only 5 MCP tools, a zero-check `SessionStart` hook, and routing rules.
-- **Cuts serial safety reviews to `1/N`**: Under Antigravity `v2.35+` / `v2.36+` background safety monitoring, built-in `read_file` is allowlisted (`0` checks), whereas MCP calls, `edit_file`, `write_file`, and shell commands each trigger serial `sir_flash_lite` review (`~1.1–1.5 s`). Merging N edits/checks into one `apply_edits` or `run_checks` call reduces both latency and safety-review count (plus Stage 3 escalation risk) to `1/N`.
+- **Cuts serial safety reviews to `1/N` (Desktop `v2.35–v2.36` / CLI `v1.5.x`)**: Antigravity runs a 3-tier safety pipeline (`agy_tool_safety` local microsecond allowlist → `sir_flash_lite` cloud review `~1.1–1.5 s` → `severe_internal_risks_agy` deep review `~5–6 s` on flagged high-risk actions). Built-in `read_file` hits the local allowlist (`0` cloud calls), whereas **both** first-party mutating tools (`edit_file`, `write_file`, `webview_browser`, `invoke_subagent`) and MCP tools report `unsupported_tool` at Tier 1 and are fully understood and reviewed at Tier 2 (`sir_flash_lite`). Merging N edits/checks into one `apply_edits` or `run_checks` call cuts latency, cloud review count, and Tier-3 escalation exposure to `1/N`. See [`docs/SAFETY_MONITOR_ANALYSIS.md`](docs/SAFETY_MONITOR_ANALYSIS.md) for the sanitized empirical audit.
 - **Small vs. multi-file tasks**: On tiny 1–2 file tasks (5–6 tool calls), the rules intentionally stay on zero-check `read_file` and single native tools so gains come from the `SessionStart` snapshot and parallel reads; MCP batching activates automatically on multi-file, multi-query, or multi-hunk sessions.
 
 ### Note for frontend & UI developers: does `agy-fast` stop the main agent from viewing screenshots or design specs?
