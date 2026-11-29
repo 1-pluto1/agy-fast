@@ -2160,6 +2160,7 @@ export function analyzeTranscriptSessions(
   let streamWaitSec = 0;
   let toolExecTimeSec = 0;
   let totalOutputTokens = 0;
+  let timedOutputTokens = 0;
   let editFileCalls = 0;
   let redundantSameTurnEditFileCalls = 0;
   let runCommandCalls = 0;
@@ -2762,6 +2763,7 @@ export function analyzeTranscriptSessions(
       }
 
       let turnActiveSec = 0;
+      let turnTimed = false;
       if (tPlanner !== null && !hasBlockingTool) {
         if (genericTimes.length > 0) {
           // Exclude leading UI progress tools (update_focus/update_steps) from anchoring
@@ -2813,6 +2815,9 @@ export function analyzeTranscriptSessions(
             activeTimeSec += execSec;
             turnActiveSec += execSec;
           }
+          if (llmSec <= 600 && spreadSec <= 600) {
+            turnTimed = true;
+          }
         } else if (
           nextPlannerMs !== null &&
           !sawErrorBeforeNextPlanner &&
@@ -2827,8 +2832,12 @@ export function analyzeTranscriptSessions(
             llmTimeSec += spanSec;
             activeTimeSec += spanSec;
             turnActiveSec += spanSec;
+            turnTimed = true;
           }
         }
+      }
+      if (turnTimed && safeOutTok > 0) {
+        timedOutputTokens += safeOutTok;
       }
       if (turnCorruptedAgyCalls > 0) {
         agyCorruptedArgWastedSec += turnActiveSec;
@@ -2906,7 +2915,7 @@ export function analyzeTranscriptSessions(
     streamWaitSec: round2(streamWaitSec),
     toolExecTimeSec: round2(toolExecTimeSec),
     totalOutputTokens,
-    effectiveTps: activeTimeSec > 0 ? round2(totalOutputTokens / activeTimeSec) : 0,
+    effectiveTps: activeTimeSec > 0 ? round2(timedOutputTokens / activeTimeSec) : 0,
     editFileCalls,
     redundantSameTurnEditFileCalls,
     runCommandCalls,
