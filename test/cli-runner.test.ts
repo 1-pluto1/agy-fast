@@ -524,4 +524,47 @@ describe("agy-fast --cli direct runner", () => {
     assert.equal(code, 0, errText);
     assert.equal(await fs.readFile(inProcTarget, "utf8"), "export const ip = 2;\n");
   });
+
+  it("reads --from-file paths with spaces and non-ASCII characters and preserves multiline edit text", async () => {
+    const project = path.join(tmpDir, "工作 目录");
+    const inputDir = path.join(project, "输入 文件");
+    const target = path.join(project, "编辑 目标.txt");
+    const payload = path.join(inputDir, "批量 编辑.json");
+    const replacement = '中文第一行\n"quoted" C:\\目录';
+    await fs.mkdir(inputDir, { recursive: true });
+    await fs.writeFile(target, "原文\n", "utf8");
+    await fs.writeFile(payload, JSON.stringify({
+      edits: [{ path: "编辑 目标.txt", hunks: [{ target: "原文", replacement }] }],
+    }), "utf8");
+
+    const result = await runCliSubprocess(
+      ["edit", "--cwd", "工作 目录", "--from-file", path.relative(project, payload)],
+      { cwd: tmpDir },
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(await fs.readFile(target, "utf8"), replacement + "\n");
+  });
+
+  it("accepts a 2 MiB UTF-8 payload and rejects an extra byte before editing", async () => {
+    const limit = 2 * 1024 * 1024;
+    const target = path.join(tmpDir, "file-limit.txt");
+    const payload = path.join(tmpDir, "file-limit.json");
+    const original = "原文\n";
+    const body = Buffer.from(JSON.stringify({
+      edits: [{ path: "file-limit.txt", hunks: [{ target: "原文", replacement: "已编辑" }] }],
+    }), "utf8");
+    await fs.writeFile(target, original, "utf8");
+    await fs.writeFile(payload, Buffer.concat([body, Buffer.alloc(limit - body.length, 0x20)]));
+
+    const exact = await runCliSubprocess(["edit", `--from-file=${payload}`], { cwd: tmpDir });
+    assert.equal(exact.code, 0, exact.stderr);
+    assert.equal(await fs.readFile(target, "utf8"), "已编辑\n");
+
+    await fs.writeFile(target, original, "utf8");
+    await fs.appendFile(payload, " ");
+    const above = await runCliSubprocess(["edit", "--from-file", payload], { cwd: tmpDir });
+    assert.equal(above.code, 1);
+    assert.match(above.stderr, /exceeds 2097152 bytes/);
+    assert.equal(await fs.readFile(target, "utf8"), original);
+  });
 });
