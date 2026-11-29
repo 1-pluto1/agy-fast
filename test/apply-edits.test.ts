@@ -109,7 +109,10 @@ describe("apply_edits", () => {
     });
 
     assert.equal(res.isError, true);
-    assert.match(res.text, /short\.txt hunk #1: startLine 1255 exceeds file length \(1 line\)/);
+    // Hunk #1: target also exists in short.txt, so drift detection wins over
+    // the length error and suggests the exact corrected bounds.
+    assert.match(res.text, /short\.txt hunk #1: target text not found within lines 1255-1259\. Exact match found outside range at L1/);
+    assert.match(res.text, /use startLine: 1, endLine: 1 or omit both bounds/i);
     assert.match(res.text, /short\.txt hunk #2: startLine 2 exceeds file length \(1 line\)/);
     assert.match(res.text, /check 'path' and refresh the line bounds/i);
     assert.match(res.text, /Retry the full corrected batch/);
@@ -149,6 +152,52 @@ describe("apply_edits", () => {
     assert.equal(res.isError, true);
     assert.match(res.text, /reversed\.txt hunk #1: Invalid line range: startLine \(20\) > endLine \(1\)/);
     assert.equal(await fs.readFile(file, "utf8"), "alpha\n");
+  });
+
+  it("keeps drift detection when startLine passed EOF after the file shrank", async () => {
+    const file = path.join(tmpDir, "shrunk.ts");
+    const lines = Array.from({ length: 90 }, (_, i) => `line ${i + 1}`);
+    await fs.writeFile(file, `${lines.join("\n")}\ntarget marker\n`, "utf8");
+
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "shrunk.ts",
+        hunks: [{ target: "target marker", replacement: "replaced marker", startLine: 95 }],
+      }],
+    });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /Exact match found outside range at L91/);
+    assert.match(res.text, /use startLine: 91, endLine: 91 or omit both bounds/i);
+    assert.doesNotMatch(res.text, /exceeds file length/);
+    assert.equal(await fs.readFile(file, "utf8"), `${lines.join("\n")}\ntarget marker\n`);
+  });
+
+  it("does not misreport a 0-byte file's line count", async () => {
+    const file = path.join(tmpDir, "empty.txt");
+    await fs.writeFile(file, "", "utf8");
+
+    const inBounds = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "empty.txt",
+        hunks: [{ target: "anything", replacement: "x", startLine: 1 }],
+      }],
+    });
+    assert.equal(inBounds.isError, true);
+    assert.match(inBounds.text, /empty\.txt hunk #1: target text not found/);
+    assert.doesNotMatch(inBounds.text, /exceeds file length/);
+
+    const outOfBounds = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [{
+        path: "empty.txt",
+        hunks: [{ target: "anything", replacement: "x", startLine: 2 }],
+      }],
+    });
+    assert.equal(outOfBounds.isError, true);
+    assert.match(outOfBounds.text, /empty\.txt hunk #1: startLine 2 exceeds file length \(1 line\)/);
+    assert.equal(await fs.readFile(file, "utf8"), "");
   });
 
   it("uses startLine/endLine to disambiguate duplicate text and rejects ambiguous matches", async () => {

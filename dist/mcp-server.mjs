@@ -2307,8 +2307,7 @@ function getLineWindowOffsets(text, lineStarts, startLine, endLine) {
     throw new Error(`Invalid line range: startLine (${sLine}) > endLine (${requestedEnd}). Correct the line bounds for this path.`);
   }
   if (startLine !== void 0 && sLine > totalLines) {
-    const unit = totalLines === 1 ? "line" : "lines";
-    throw new Error(`startLine ${sLine} exceeds file length (${totalLines} ${unit}). Check 'path' and refresh the line bounds.`);
+    return { windowStart: text.length, windowEnd: text.length };
   }
   const eLine = Math.min(totalLines, requestedEnd ?? totalLines);
   const windowStart = lineStarts[sLine - 1] ?? text.length;
@@ -2464,7 +2463,9 @@ ${snippet.join("\n")}`;
 }
 function planHunksForContent(normalizedContent, hunks, displayPath) {
   const lineStarts = computeLineStarts(normalizedContent);
-  if (lineStarts.at(-1) === normalizedContent.length) lineStarts.pop();
+  if (normalizedContent.length > 0 && lineStarts.at(-1) === normalizedContent.length) {
+    lineStarts.pop();
+  }
   const spans = [];
   const errors = [];
   for (let idx = 0; idx < hunks.length; idx++) {
@@ -2534,6 +2535,15 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           }
           hint = ` Exact match found outside range at ${hitLines} \u2014 check 'path', then ${action}`;
         } else {
+          const outOfBoundsStart = hunk.startLine !== void 0 && Math.trunc(hunk.startLine) > lineStarts.length;
+          if (outOfBoundsStart) {
+            const totalLines = lineStarts.length;
+            const unit = totalLines === 1 ? "line" : "lines";
+            errors.push(
+              `${displayPath} hunk #${idx + 1}: startLine ${Math.trunc(hunk.startLine)} exceeds file length (${totalLines} ${unit}). Check 'path' and refresh the line bounds.`
+            );
+            continue;
+          }
           const effStart = hunk.startLine ?? 1;
           const effEnd = hunk.endLine ?? lineStarts.length;
           if (effEnd - effStart + 1 > MAX_NEARBY_LINES - 4) {
@@ -11314,10 +11324,10 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = "Atomic multi-file edits. One edits entry per file with its hunks. Copy exact current target text. Omit line bounds for a unique target. Bounds are 1-based. bestEffort is atomic per file. dryRun validates only. verify runs after success. diff shows +-2 lines. Absolute cwd if no roots/list. 8800B UTF-8 max.";
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
   return {
     name: "apply_edits",
-    description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks. overwrite replaces files. replaceAll covers matches in scope.`,
+    description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
     inputSchema: {
       type: "object",
       properties: {

@@ -150,8 +150,9 @@ function getLineWindowOffsets(
     throw new Error(`Invalid line range: startLine (${sLine}) > endLine (${requestedEnd}). Correct the line bounds for this path.`);
   }
   if (startLine !== undefined && sLine > totalLines) {
-    const unit = totalLines === 1 ? "line" : "lines";
-    throw new Error(`startLine ${sLine} exceeds file length (${totalLines} ${unit}). Check 'path' and refresh the line bounds.`);
+    // Return an empty window so planHunksForContent can still scan the whole
+    // file for line-drifted exact matches before reporting the length error.
+    return { windowStart: text.length, windowEnd: text.length };
   }
 
   const eLine = Math.min(totalLines, requestedEnd ?? totalLines);
@@ -368,8 +369,14 @@ function planHunksForContent(
   displayPath: string,
 ): { newNormalized: string; appliedMatches: number; spans: MatchSpan[]; errors: string[] } {
   const lineStarts = computeLineStarts(normalizedContent);
-  // Drop the EOF marker from the editable line range.
-  if (lineStarts.at(-1) === normalizedContent.length) lineStarts.pop();
+  // Drop the EOF marker from the editable line range (keep it for 0-byte
+  // files, where the single entry is also the start of line 1).
+  if (
+    normalizedContent.length > 0 &&
+    lineStarts.at(-1) === normalizedContent.length
+  ) {
+    lineStarts.pop();
+  }
   const spans: MatchSpan[] = [];
   const errors: string[] = [];
 
@@ -452,6 +459,19 @@ function planHunksForContent(
           }
           hint = ` Exact match found outside range at ${hitLines} — check 'path', then ${action}`;
         } else {
+          // No exact match anywhere: an explicit startLine past EOF is the
+          // actionable root cause, so report the real file length now.
+          const outOfBoundsStart =
+            hunk.startLine !== undefined &&
+            Math.trunc(hunk.startLine) > lineStarts.length;
+          if (outOfBoundsStart) {
+            const totalLines = lineStarts.length;
+            const unit = totalLines === 1 ? "line" : "lines";
+            errors.push(
+              `${displayPath} hunk #${idx + 1}: startLine ${Math.trunc(hunk.startLine!)} exceeds file length (${totalLines} ${unit}). Check 'path' and refresh the line bounds.`,
+            );
+            continue;
+          }
           const effStart = hunk.startLine ?? 1;
           const effEnd = hunk.endLine ?? lineStarts.length;
           if (effEnd - effStart + 1 > MAX_NEARBY_LINES - 4) {

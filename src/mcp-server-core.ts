@@ -383,13 +383,13 @@ function buildApplyEditsToolDefinition(
         },
       };
 
-  const baseDesc = "Atomic multi-file edits. One edits entry per file with its hunks. Copy exact current target text. Omit line bounds for a unique target. Bounds are 1-based. bestEffort is atomic per file. dryRun validates only. verify runs after success. diff shows +-2 lines. Absolute cwd if no roots/list. 8800B UTF-8 max.";
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
 
   return {
     name: "apply_edits",
     description: preferStringEdits
       ? baseDesc
-      : `${baseDesc} Use create XOR hunks. overwrite replaces files. replaceAll covers matches in scope.`,
+      : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
     inputSchema: {
       type: "object",
       properties: {
