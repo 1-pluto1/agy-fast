@@ -2595,6 +2595,20 @@ export async function runBatchSearch(
   const rawCharLens = rawSections.map((s) => s.length);
   const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
 
+  const broadScanTip =
+    '\n... [tip: for broad scans, use outputMode: "files_with_matches" or "count"]';
+  const broadScanTipBytes = Buffer.byteLength(broadScanTip, "utf8");
+  const overBaseChars = joined.length > maxChars;
+  const overBaseBytes = joinedBytes > maxBytes;
+  const hasBroadContentTruncation = executed.some(
+    (ex) =>
+      Boolean(ex.contentResult) &&
+      ((ex.contentResult!.truncated && ex.contentResult!.totalMatches >= 40) ||
+        ((overBaseChars || overBaseBytes) &&
+          (ex.contentResult!.totalMatches >= 10 ||
+            (ex.contentResult!.totalMatches >= 4 && ex.text.length >= 1200)))),
+  );
+
   const renderFittedSections = (targetMaxChars: number, targetMaxBytes: number): string => {
     const overChars = joined.length > targetMaxChars;
     const overBytes = joinedBytes > targetMaxBytes;
@@ -2639,9 +2653,47 @@ export async function runBatchSearch(
     return fitSectionsToByteBudget(finalSections, targetMaxChars, targetMaxBytes, separator);
   };
 
-  const initialText = renderFittedSections(maxChars, maxBytes);
-  const wasTruncated =
-    joined.length > maxChars || joinedBytes > maxBytes || initialText !== joined;
+  const hasInlineFilesModeHint = (text: string): boolean =>
+    text.includes('use outputMode: "files_with_matches"]');
+
+  const renderWithOptionalTip = (
+    targetMaxChars: number,
+    targetMaxBytes: number,
+    allowShrinkForTip: boolean,
+  ): string => {
+    if (!allowShrinkForTip) {
+      if (
+        hasBroadContentTruncation &&
+        !hasInlineFilesModeHint(initialFitted) &&
+        initialFitted.length + broadScanTip.length <= targetMaxChars &&
+        Buffer.byteLength(initialFitted, "utf8") + broadScanTipBytes <= targetMaxBytes
+      ) {
+        return `${initialFitted}${broadScanTip}`;
+      }
+      return initialFitted;
+    }
+    if (
+      hasBroadContentTruncation &&
+      targetMaxChars >= 400 + broadScanTip.length &&
+      targetMaxBytes >= 400 + broadScanTipBytes
+    ) {
+      const fitted = renderFittedSections(
+        targetMaxChars - broadScanTip.length,
+        targetMaxBytes - broadScanTipBytes,
+      );
+      if (
+        !hasInlineFilesModeHint(fitted) &&
+        fitted.length + broadScanTip.length <= targetMaxChars &&
+        Buffer.byteLength(fitted, "utf8") + broadScanTipBytes <= targetMaxBytes
+      ) {
+        return `${fitted}${broadScanTip}`;
+      }
+    }
+    return renderFittedSections(targetMaxChars, targetMaxBytes);
+  };
+
+  const initialFitted = renderFittedSections(maxChars, maxBytes);
+  const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
 
   if (wasTruncated) {
     const spillContent = joined.endsWith("\n") ? joined : `${joined}\n`;
@@ -2656,9 +2708,10 @@ export async function runBatchSearch(
     if (reservation) {
       const footer = reservation.commit();
       if (footer) {
-        const reducedText = renderFittedSections(
+        const reducedText = renderWithOptionalTip(
           maxChars - reservation.footerChars,
           maxBytes - reservation.footerBytes,
+          true,
         );
         const withFooter = `${reducedText}${footer}`;
         if (
@@ -2672,7 +2725,7 @@ export async function runBatchSearch(
   }
 
   return {
-    text: initialText,
+    text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: false,
   };
 }

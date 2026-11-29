@@ -323,6 +323,10 @@ export async function runChecks(
     return `${headerLine}\n$ ${displayCmd}\n`;
   };
 
+  const fullModeTip =
+    '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
+  const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
+
   // Precompute normalized/prepared entries once so optional spill re-budgeting avoids redundant ANSI/folding passes.
   const fullPreparedEntries =
     outputMode === "full"
@@ -361,6 +365,16 @@ export async function runChecks(
           };
         })
       : null;
+
+  const hasPassingOutputInFullMode =
+    outputMode === "full" &&
+    fullPreparedEntries !== null &&
+    fullPreparedEntries.some(
+      (entry, idx) =>
+        Boolean(outcomes[idx]?.passed) &&
+        !entry.notRun &&
+        entry.rawBody !== "(no output)",
+    );
 
   interface CompactPassEntry {
     index: number;
@@ -459,6 +473,7 @@ export async function runChecks(
     const availBytes = Math.max(0, bodyByteBudget - totalSepBytes);
 
     let truncated = false;
+    let fullModeTruncated = false;
     let blocks: string[];
 
     if (outputMode === "full" && fullPreparedEntries) {
@@ -477,13 +492,25 @@ export async function runChecks(
         return entry;
       });
 
+      const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const willTruncateFull =
+        totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+      const canReserveFullTip =
+        willTruncateFull &&
+        hasPassingOutputInFullMode &&
+        bodyBudget >= 400 + fullModeTip.length &&
+        bodyByteBudget >= 400 + fullModeTipBytes;
+      const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
+      const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
+
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
-        availChars,
+        Math.max(0, availChars - reserveTipChars),
       );
       const fullByteBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.byteSize),
-        availBytes,
+        Math.max(0, availBytes - reserveTipBytes),
       );
 
       blocks = rawEntries.map((entry, idx) => {
@@ -494,6 +521,7 @@ export async function runChecks(
           return entry.fullBlock;
         }
         truncated = true;
+        fullModeTruncated = true;
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
@@ -734,17 +762,32 @@ export async function runChecks(
       }
     }
 
+    const appendFullTip =
+      outputMode === "full" &&
+      fullModeTruncated &&
+      hasPassingOutputInFullMode &&
+      bodyBudget >= 400 + fullModeTip.length &&
+      bodyByteBudget >= 400 + fullModeTipBytes;
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      bodyBudget,
-      bodyByteBudget,
+      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
+      appendFullTip
+        ? Math.max(0, bodyByteBudget - fullModeTipBytes)
+        : bodyByteBudget,
       separator,
       "head-tail",
     );
     if (fittedBlocks !== rawJoined) truncated = true;
-    const assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    if (
+      appendFullTip &&
+      assembled.length + fullModeTip.length <= targetMaxChars &&
+      Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes
+    ) {
+      assembled = `${assembled}${fullModeTip}`;
+    }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
     const byteCapped = truncateWithByteNotice(text, targetMaxBytes);

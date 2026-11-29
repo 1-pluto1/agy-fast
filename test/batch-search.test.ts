@@ -1648,4 +1648,59 @@ describe("batch_search", () => {
     assert.equal(badQueryRes.isError, false);
     assert.match(badQueryRes.text, /Example: \{"queries":/);
   });
+
+  it("appends a compact files_with_matches/count tip on broad truncated content scans within budget", async () => {
+    const tipDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-broad-tip-"));
+    try {
+      const manyLines = Array.from({ length: 60 }, (_, i) => `export const BROAD_TOKEN_${i} = ${i};`).join("\n") + "\n";
+      await fs.writeFile(path.join(tipDir, "many.ts"), manyLines, "utf8");
+
+      const cappedRes = await runBatchSearch({
+        cwd: tipDir,
+        queries: [{ type: "text", pattern: "BROAD_TOKEN_" }],
+      });
+      assert.equal(cappedRes.isError, false);
+      assert.match(cappedRes.text, /\.\.\. \[truncated at 40 matches\]/);
+      assert.match(cappedRes.text, /\.\.\. \[tip: for broad scans, use outputMode: "files_with_matches" or "count"\]/);
+      assert.ok(Buffer.byteLength(cappedRes.text, "utf8") <= 8_800);
+
+      // Explicit small maxResults (<40) and files_with_matches do NOT emit redundant tip
+      const smallCapRes = await runBatchSearch({
+        cwd: tipDir,
+        queries: [{ type: "text", pattern: "BROAD_TOKEN_", maxResults: 5 }],
+      });
+      assert.doesNotMatch(smallCapRes.text, /\[tip:/);
+
+      const filesModeRes = await runBatchSearch({
+        cwd: tipDir,
+        queries: [{ type: "text", pattern: "BROAD_TOKEN_", outputMode: "files_with_matches" }],
+      });
+      assert.doesNotMatch(filesModeRes.text, /\[tip:/);
+
+      // Non-overflowing 40-match cap where tip would push past maxChars must NOT evict real matches to fit tip
+      const baseLen = cappedRes.text.replace(/\n\.\.\. \[tip:.*$/, "").length;
+      const tightFitRes = await runBatchSearch({
+        cwd: tipDir,
+        maxChars: baseLen + 10,
+        queries: [{ type: "text", pattern: "BROAD_TOKEN_" }],
+      });
+      assert.equal(tightFitRes.isError, false);
+      assert.match(tightFitRes.text, /BROAD_TOKEN_39/);
+      assert.doesNotMatch(tightFitRes.text, /\[tip:/);
+
+      // Source lines containing literal "files_with_matches" must NOT suppress broadScanTip
+      const literalLines = Array.from(
+        { length: 45 },
+        (_, i) => `export const LIT_${i} = "files_with_matches";`,
+      ).join("\n") + "\n";
+      await fs.writeFile(path.join(tipDir, "literal.ts"), literalLines, "utf8");
+      const literalRes = await runBatchSearch({
+        cwd: tipDir,
+        queries: [{ type: "text", pattern: "LIT_", path: path.join(tipDir, "literal.ts") }],
+      });
+      assert.match(literalRes.text, /\.\.\. \[tip: for broad scans, use outputMode: "files_with_matches" or "count"\]/);
+    } finally {
+      await fs.rm(tipDir, { recursive: true, force: true });
+    }
+  });
 });

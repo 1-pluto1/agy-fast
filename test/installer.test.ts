@@ -1025,4 +1025,67 @@ describe("installer", () => {
       await fs.rm(cfgHome, { recursive: true, force: true });
     }
   });
+
+  it("reports read-only local Antigravity storage metrics in doctor without modifying user history", async () => {
+    const stgHome = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-doc-storage-"));
+    try {
+      const env = makeIsolatedEnv(stgHome);
+      execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+
+      // Seed fake conversations DB and a stale (>60d) brain session transcript
+      const convDir = path.join(stgHome, ".gemini", "antigravity", "conversations");
+      const staleLogDir = path.join(
+        stgHome,
+        ".gemini",
+        "antigravity",
+        "brain",
+        "old-session-1",
+        ".system_generated",
+        "logs",
+      );
+      await fs.mkdir(convDir, { recursive: true });
+      await fs.mkdir(staleLogDir, { recursive: true });
+      const dbFile = path.join(convDir, "old-session-1.db");
+      const trFile = path.join(staleLogDir, "transcript.jsonl");
+      await fs.writeFile(dbFile, "x".repeat(4096), "utf8");
+      await fs.writeFile(trFile, '{"type":"USER_INPUT"}\n', "utf8");
+      const oldDate = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000);
+      await fs.utimes(trFile, oldDate, oldDate);
+      await fs.utimes(path.join(stgHome, ".gemini", "antigravity", "brain", "old-session-1"), oldDate, oldDate);
+
+      const docOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut, /Storage\s+:.*conversations:.*1 DBs.*1 brain dirs; 1 session\(s\) older than 60d/);
+
+      // Also detects antigravity-acp storage and skips storage scan during install hot path
+      const acpConvDir = path.join(stgHome, ".gemini", "antigravity-acp", "conversations");
+      await fs.mkdir(acpConvDir, { recursive: true });
+      await fs.writeFile(path.join(acpConvDir, "acp-session.PB"), "y".repeat(2048), "utf8");
+      const docOut2 = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "doctor"],
+        { env, encoding: "utf8" },
+      );
+      assert.match(docOut2, /Storage\s+:.*conversations:.*2 DBs/);
+      const reinstallOut = execFileSync(
+        process.execPath,
+        [INSTALL_SCRIPT, "install", "--no-enable", "--no-acp"],
+        { env, encoding: "utf8" },
+      );
+      assert.doesNotMatch(reinstallOut, /^\s*-\s*Storage\s*:/m);
+
+      // Strictly read-only: history files remain untouched
+      assert.equal((await fs.stat(dbFile)).size, 4096);
+      assert.equal(await fs.readFile(trFile, "utf8"), '{"type":"USER_INPUT"}\n');
+    } finally {
+      await fs.rm(stgHome, { recursive: true, force: true });
+    }
+  });
 });

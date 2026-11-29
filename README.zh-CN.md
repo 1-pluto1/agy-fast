@@ -159,7 +159,7 @@ node scripts/install.mjs install --project /path/to/your-repo
 | **原生插件清单** | [`plugin.json`](plugin.json) | 符合官方规范的元数据，通过 `agy plugin validate --strict` 零警告校验 |
 | **本地常驻 MCP 服务** | [`mcp_config.json`](mcp_config.json) → [`dist/mcp-server.mjs`](dist/mcp-server.mjs) | 常驻本地进程，在 `agy-fast_fast` 下以急加载（`"eager": true`）暴露 5 个强类型合并工具 |
 | **会话启动快照钩子** | [`hooks.json`](hooks.json) → [`dist/session-start.mjs`](dist/session-start.mjs) | 仅在 `SessionStart` 运行一次（`~35–50 ms`，内置 `250 ms` 扫描熔断与系统/用户目录黑名单），注入 `≤1.5 KB` 项目/Git/目录快照 |
-| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `8.5 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
+| **工具路由与卫生规则** | [`rules/AGENTS.md`](rules/AGENTS.md) | 约 `6.2 KB` 精简路由规则，内联参数签名（支持自定义 `rules/AGENTS.local.md`，需带 `trigger: always_on` frontmatter，更新与重装自动保留） |
 | **后台自动更新器** | [`dist/updater.mjs`](dist/updater.mjs) | 4 小时分离式后台检查，先暂存执行 MCP 冒烟校验再原子替换 |
 | **离线基准测试工具** | [`dist/benchmark.mjs`](dist/benchmark.mjs) | 本地解析 `transcript.jsonl` 并输出单次指标或前后 A/B 对比 |
 
@@ -213,8 +213,8 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | 任务场景 | 推荐工具 | 核心原因 |
 | :--- | :--- | :--- |
 | 执行 ≥2 条文本、正则、Glob、模糊路径或只读 Git 查询 | **`batch_search`** | 1 次调用并发跑最多 20 条查询（本地 `<70 ms`） |
-| 摸清未知大文件结构（`>300` 行） | **`quick_outline`** *（或 **`read_slices`**）* | 扁平 `paths` 参数一次提取最多 40 个文件符号大纲，避免盲读整文件 |
-| 读取小文件（`<300` 行）或已知行号区间 | 内置 `read_file` | 本地白名单直放（`~7 ms`、单次 `46 KB`、零远端校验） |
+| 摸清未知大文件结构（单文件 `>800` 行，或 `≥3` 个 `>300` 行文件） | **`quick_outline`** *（或 **`read_slices`**）* | 扁平 `paths` 参数一次提取最多 40 个文件符号大纲，避免盲读整文件 |
+| 读取 `1–2` 个文件（`<=800` 行）或已知行号区间 | 内置 `read_file` | 本地白名单直放（`~7 ms`、单次 `46 KB / 800 行`、零安全校验） |
 | 同轮多处/跨文件编辑，或“编辑 + 校验” | **`apply_edits`** | 原子或 `bestEffort` 落盘 + 可选内联 `verify` |
 | 执行 ≥2 条独立构建、检查、测试或诊断命令 | **`run_checks`** | 受控并发执行，头尾折叠提取核心报错与测试汇总 |
 
@@ -306,7 +306,8 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 | `AGY_FAST_UPDATE_CHANNEL` | `release` *（默认）* \| `main` | 跟踪稳定发版标签或 `main` 分支 |
 | `AGY_FAST_REPO` | Git 仓库地址 | 自定义镜像或 Fork 仓库地址 |
 | `AGY_FAST_TOOL_LOADING` | `eager` *（默认）* \| `lazy` | 覆盖安装/更新时写入 `mcp_config.json` 的 MCP 工具加载模式（亦支持 `config --tool-loading`） |
-| `AGY_FAST_CACHE_DIR` | 目录路径 *（默认 `~/.gemini/cache/agy-fast`）* | 覆盖本地缓存目录（存放 `config.json`、更新状态与锁文件） |
+| `AGY_FAST_CACHE_DIR` | 目录路径 *（默认 `~/.gemini/cache/agy-fast`）* | 覆盖本地缓存目录（存放 `config.json`、更新状态、锁文件与超限 `spills/` 溢写文件） |
+| `AGY_FAST_SPILL` | `1` *（默认）* \| `0` \| `off` | 开启/关闭超限结果自动溢写到 `<cache>/spills/`（针对截断的 `run_checks` / `apply_edits(verify)` / `batch_search` 保存完整输出；单文件上限 2 MiB、最多保留 20 份 FIFO 轮转） |
 | `AGY_FAST_EDITS_FORMAT` | `auto` *（默认）* \| `array` \| `string` | 控制 `apply_edits.edits` 参数格式策略（`auto` 在支持 `"eager": true` 的 CLI ≥1.5.8、桌面端 2.0、IDE 与第三方客户端统一走省 token 的强类型原生数组，在旧版懒加载 CLI 1.5.0–1.5.7 自动切换为 JSON 数组字符串以防 `[]` 丢参；服务端始终同时兼容两种格式） |
 | `AGY_FAST_HOST` | 如 `cli@1.5.14`、`ide@2.7.0`、`desktop@2.34.0` | 手动覆盖自动探测到的 Antigravity 宿主端类型与版本 |
 | `AGY_FAST_TOOLS` | 逗号分隔工具名 *（默认全部 5 个）* | 仅暴露指定的 MCP 工具子集（亦支持 `--tools <列表>`） |
@@ -334,7 +335,25 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 可以。在连续 10 天脱敏真实编码日志实测中，单次 MCP 调用平均打包约 4.9 个操作，使每 10 次操作的模型轮次降低 **33.7%**、综合折算 Token 额度降低 **31.5%**（`≥150k` 长上下文省 **36.5%**，子代理省 **54.0%**）、工具回传上传字节降低 **39.7%**，且 `>60s` 卡顿轮次从 **31.2% 降至 7.4%**。
 
 ### `agy-fast` 会替代 Antigravity 内置的 `read_file` 或 `edit_file` 吗？
-不会，两者是互补的混合协作模式。Antigravity 内置 `read_file` 属于本地白名单放行（`~7 ms`、单次 `46 KB`、零远端校验），因此小文件与已知行段仍直接并行使用内置 `read_file`；而批量搜索、大文件大纲提取、跨文件/多处原子编辑（含 `verify`）以及并发检查则交由 `agy-fast` 合并执行。
+不会，两者是互补的混合协作模式。Antigravity 内置 `read_file` 属于本地白名单放行（`~7 ms`、单次 `46 KB / 800 行`、零远端/安全校验），因此单文件 `<=800` 行与已知行段仍直接并行使用内置 `read_file`；而批量搜索、超大/多文件大纲提取、跨文件/多处原子编辑（含 `verify`）以及并发检查则交由 `agy-fast` 合并执行。
+
+### `agy-fast` 会触发自定义 Agent 4x 扣额或增加后台安全复审开销吗？为什么极小任务没调用 MCP 工具？
+- **不触发 4x 自定义 Agent 扣额**：`agy-fast` **不含任何自定义 Agent**（`agents 0`），仅提供 5 个 MCP 工具、零审查的 `SessionStart` 钩子与路由规则。
+- **把串行安全审查压成 `1/N`**：在 Antigravity `v2.35+` / `v2.36+` 后台安全监控下，内置 `read_file` 属白名单放行（0 次审查），而 MCP 工具、原生 `edit_file` / `write_file` 与 shell 命令每次都会串行触发 `sir_flash_lite` 复核（约 `1.1–1.5 s`）。`agy-fast` 将 N 次编辑/检查合并为 1 次 `apply_edits` 或 `run_checks`，同步把延迟、串行安全审查次数及误升 Stage 3 的概率降为 `1/N`。
+- **小任务 vs 多文件任务**：在仅 1–2 个文件、5–6 次工具调用的极小任务里，规则会主动保留在免审 `read_file` 与原生单条工具上，主要靠 `SessionStart` 快照与并行读取提速；多文件、多查询或跨处修改会话才会自动激活 MCP 批处理。
+
+### 前端 / UI 开发者须知：`agy-fast` 会禁止主代理直接看截图或设计稿吗？
+不会——Rule 3 采用的是**按上下文长度与场景分级**策略，而不是一刀切禁图：
+- **中短会话（`<150k` tokens）与像素级 UI / 设计稿还原**：允许主代理**直接看 1–2 张界面截图或设计稿**，保证对齐、留白、色彩层次与视觉细节不因文字转述失真。完成视觉调整、准备转入长链路多文件编码前，建议顺手执行一次 `/compact`（或新开会话）把历史图片剥离出上下文。
+- **长会话（`>150k` tokens）与批量截图 / 多页 QA / 单据 OCR**：在超过 `150k` tokens 的长会话里直接塞入 `.png`/`.jpg`/`.webp` 会触发缓存失效与 **3–7× TTFT 悬崖（`40–97 秒/轮`）**，因此这类场景会自动委派子代理只回传结构化**纯文本结论**（选择器、数值、具体待修项）。
+- **视觉密集型项目的个人覆写**：如果你的前端工作流希望主代理始终无限制直接看图，只需在 `<插件目录>/rules/AGENTS.local.md` 中添加个人覆盖规则（已加入 `.gitignore`，自动更新与重装时永久保留）：
+
+```markdown
+---
+trigger: always_on
+---
+Override Rule 3: Always allow direct image reads in the main session for UI/design review.
+```
 
 ### 支持哪些 Antigravity 客户端与操作系统？
 同时支持 **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0** 与 **Antigravity IDE**，兼容 **macOS、Linux 与 Windows**。仅需 **Node.js >= 20** 且零运行期依赖（可选安装 `ripgrep`/`rg`，缺失时自动回退纯 Node.js）。
@@ -344,6 +363,48 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 
 ### 如何验证本机加速效果或彻底卸载？
 运行 `node dist/benchmark.mjs analyze --local --split-usage` 即可纯离线统计本机日志的前后对比。随时可执行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` 一键干净卸载。
+
+### 为什么长思考或大代码轮次（`>60s–120s`）在代理环境下容易报 `unexpected EOF` / `broken pipe` / `stream interrupted`？
+深度思考或跨文件编码轮次会让单条 SSE 连接持续 1–5 分钟；代理软件的自动测速切节点（`url-test` / `fallback`）、UDP/QUIC 静默丢包或过短的空闲读超时，都会在流式传输中途掐断连接（可通过 `benchmark.mjs` 的 `Network/SSE disconnect errors` 指标直接定位）。为守住隐私与零侵入边界，`agy-fast` **不会**读取或改写第三方代理配置；推荐在你的代理客户端把以下 Antigravity API 域名固定分流到**手动选定的稳定 TCP 节点**并开启 TCP KeepAlive：
+
+<details>
+<summary>可直接复制的代理分流模板（Clash / Mihomo 合并覆写、Surge、sing-box）</summary>
+
+**Clash / Mihomo（Clash Verge Rev / Mihomo Party 等 GUI 的 YAML 合并覆写请务必使用 `prepend-rules:`，切勿写顶层 `rules:` 以免覆盖订阅原有全部规则；若直接编辑独立 `mihomo` 核心主配置 `config.yaml`，请将这 4 条放到顶层 `rules:` 最上方，原生核心会静默忽略 `prepend-rules:`；请把 `Static-TCP-Node` 替换为你的手动稳定 TCP 节点或策略组名）：**
+```yaml
+keep-alive-idle: 15
+keep-alive-interval: 15
+prepend-rules:
+  - DOMAIN,daily-cloudcode-pa.googleapis.com,Static-TCP-Node
+  - DOMAIN,cloudcode-pa.googleapis.com,Static-TCP-Node
+  - DOMAIN,oauth2.googleapis.com,Static-TCP-Node
+  - DOMAIN,aicode.googleapis.com,Static-TCP-Node
+```
+
+**Surge（放在 `[Rule]` 靠前位置，高于通用 Google / `FINAL` 规则）：**
+```ini
+DOMAIN,daily-cloudcode-pa.googleapis.com,Static-TCP-Node
+DOMAIN,cloudcode-pa.googleapis.com,Static-TCP-Node
+DOMAIN,oauth2.googleapis.com,Static-TCP-Node
+DOMAIN,aicode.googleapis.com,Static-TCP-Node
+```
+
+**sing-box（加入 `route.rules` 靠前位置，高于通用 Google / `final` 规则）：**
+```json
+{
+  "domain": [
+    "daily-cloudcode-pa.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "aicode.googleapis.com"
+  ],
+  "outbound": "Static-TCP-Node"
+}
+```
+
+> 提示：自建节点或反代请将 `read_timeout` / `idle_timeout` 调至 `≥ 300s–600s`，并配置稳定上游 DNS（DoH/DoT），避免 OAuth 刷新超时连带断流。
+
+</details>
 
 ## 本地开发与测试
 

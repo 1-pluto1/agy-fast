@@ -248,6 +248,20 @@ describe("spill-on-overflow (Issue #80)", () => {
       assert.match(rawSpill, /RAW_PINO_NOISE_15/);
       assert.match(rawSpill, /VERIFY_DETAIL_080/);
       assert.match(rawSpill, /VERIFY_FINAL_TAIL: 161 errors/);
+
+      // 3. Passing truncated verify + diff: true -> compact diff is placed BEFORE trailing spill footer
+      const passDiffSpill = await runApplyEdits({
+        cwd: workDir,
+        diff: true,
+        maxVerifyChars: 800,
+        edits: [{ path: "app.ts", hunks: [{ target: "v = 3", replacement: "v = 4" }] }],
+        verify: `${nodeBin} -e "for (let i = 0; i < 4; i++) console.error('WARNING: pass_verify_' + i + '_' + 'z'.repeat(500))"`,
+      });
+      assert.equal(passDiffSpill.isError, false);
+      assert.ok(Buffer.byteLength(passDiffSpill.text, "utf8") <= DEFAULT_INLINE_MAX_BYTES);
+      assert.match(passDiffSpill.text, /-export const v = 3;\n\+export const v = 4;/);
+      const passSpillPath = extractSpillPath(passDiffSpill.text);
+      assert.ok(passSpillPath, `Expected trailing spill footer after diff:\n${passDiffSpill.text}`);
     });
   });
 
@@ -509,6 +523,19 @@ describe("spill-on-overflow (Issue #80)", () => {
         path.dirname(gemWritten.filePath),
         path.join(customGemHome, "cache", "agy-fast", "spills"),
       );
+
+      // Symlink planted at GEMINI_HOME itself -> refuses & fails open without touching victimDir
+      if (symlinkSupported) {
+        const symGemHome = path.join(rootDir, "sym-gem-home");
+        await fsp.symlink(victimDir, symGemHome, process.platform === "win32" ? "junction" : "dir");
+        const blockedGemHome = writeSpillFile({
+          tool: "batch_search",
+          rawContent: "must not reach victim via GEMINI_HOME symlink",
+          env: { GEMINI_HOME: symGemHome },
+        });
+        assert.equal(blockedGemHome, null);
+        assert.deepEqual(await fsp.readdir(victimDir), []);
+      }
 
       // Read-only cacheDir on non-root POSIX -> fails open cleanly without turning tool result into an error
       if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {

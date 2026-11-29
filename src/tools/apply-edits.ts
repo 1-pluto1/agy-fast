@@ -84,6 +84,7 @@ interface PlannedWrite {
   lineDelta: number;
   created: boolean;
   isNoOp: boolean;
+  shiftedHunks?: string[];
   diffText?: string;
 }
 
@@ -165,6 +166,7 @@ function getLineWindowOffsets(
 }
 
 const MAX_NEARBY_LINES = 26;
+const MAX_DRIFT_RECOVERY_LINES = 50;
 
 function formatNearbyLines(
   text: string,
@@ -369,7 +371,13 @@ function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
   displayPath: string,
-): { newNormalized: string; appliedMatches: number; spans: MatchSpan[]; errors: string[] } {
+): {
+  newNormalized: string;
+  appliedMatches: number;
+  spans: MatchSpan[];
+  shiftedHunks: string[];
+  errors: string[];
+} {
   const lineStarts = computeLineStarts(normalizedContent);
   // Drop the EOF marker from the editable line range (keep it for 0-byte
   // files, where the single entry is also the start of line 1).
@@ -380,6 +388,7 @@ function planHunksForContent(
     lineStarts.pop();
   }
   const spans: MatchSpan[] = [];
+  const shiftedHunks: string[] = [];
   const errors: string[] = [];
 
   for (let idx = 0; idx < hunks.length; idx++) {
@@ -447,6 +456,49 @@ function planHunksForContent(
           gPos = found + Math.max(1, normTarget.length);
         }
         if (globalOffsets.length > 0) {
+          // Auto-recover when the target has a single globally unique exact match within a
+          // tight line-drift margin (and replaceAll is not requested), eliminating wasted
+          // retry turns caused by minor line shifts from earlier edits.
+          if (!hunk.replaceAll && globalOffsets.length === 1) {
+            const uniqueOffset = globalOffsets[0]!;
+            const matchStartLine = offsetToLine(lineStarts, uniqueOffset);
+            const matchEndOffset =
+              normTarget.length > 0 ? uniqueOffset + normTarget.length - 1 : uniqueOffset;
+            const matchEndLine = offsetToLine(lineStarts, matchEndOffset);
+            const reqStart =
+              hunk.startLine !== undefined ? Math.trunc(hunk.startLine) : 1;
+            const reqEnd =
+              hunk.endLine !== undefined
+                ? Math.trunc(hunk.endLine)
+                : Math.max(reqStart, lineStarts.length);
+            const driftLines =
+              matchEndLine < reqStart
+                ? reqStart - matchEndLine
+                : matchStartLine > reqEnd
+                  ? matchStartLine - reqEnd
+                  : 0;
+            if (driftLines <= MAX_DRIFT_RECOVERY_LINES) {
+              const fromLabel =
+                hunk.endLine === undefined && reqStart > lineStarts.length
+                  ? `${reqStart}+`
+                  : reqStart === reqEnd
+                    ? `${reqStart}`
+                    : `${reqStart}-${reqEnd}`;
+              const toLabel = formatMatchLineRange(
+                lineStarts,
+                uniqueOffset,
+                normTarget.length,
+              );
+              shiftedHunks.push(`L${fromLabel}->${toLabel}`);
+              spans.push({
+                start: uniqueOffset,
+                end: uniqueOffset + normTarget.length,
+                replacement: normReplacement,
+                hunkIndex: idx,
+              });
+              continue;
+            }
+          }
           const hitLines = globalOffsets
             .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length))
             .join(", ");
@@ -516,7 +568,13 @@ function planHunksForContent(
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors,
+    };
   }
 
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -532,7 +590,13 @@ function planHunksForContent(
   }
 
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors,
+    };
   }
 
   const pieces: string[] = [];
@@ -548,6 +612,7 @@ function planHunksForContent(
     newNormalized: pieces.join(""),
     appliedMatches: spans.length,
     spans,
+    shiftedHunks,
     errors: [],
   };
 }
@@ -2048,6 +2113,7 @@ export async function runApplyEdits(
       lineDelta,
       created: false,
       isNoOp,
+      ...(planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {}),
       diffText,
     });
   }
@@ -2101,9 +2167,13 @@ export async function runApplyEdits(
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
+    const shiftedNote =
+      p.shiftedHunks && p.shiftedHunks.length > 0
+        ? `; auto-shifted ${p.shiftedHunks.join(", ")}`
+        : "";
     const action = p.created
       ? "created"
-      : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"})`;
+      : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
     return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
@@ -2254,6 +2324,7 @@ export async function runApplyEdits(
     );
     let finalText = initialVerify.text;
     let appliedSection = initialVerify.appliedSection;
+    let spillFooter = "";
 
     if (initialVerify.verifyTruncated) {
       const rawOut = normalizeTerminalOutput(res.stdout);
@@ -2287,7 +2358,8 @@ export async function runApplyEdits(
           );
           const withFooter = `${reduced.text}${footer}`;
           if (Buffer.byteLength(withFooter, "utf8") <= DEFAULT_INLINE_MAX_BYTES) {
-            finalText = withFooter;
+            finalText = reduced.text;
+            spillFooter = footer;
             appliedSection = reduced.appliedSection;
           }
         }
@@ -2302,7 +2374,10 @@ export async function runApplyEdits(
         .filter((d): d is string => Boolean(d));
       if (diffBlocks.length > 0) {
         const remaining =
-          DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - 2;
+          DEFAULT_INLINE_MAX_BYTES -
+          Buffer.byteLength(finalText, "utf8") -
+          Buffer.byteLength(spillFooter, "utf8") -
+          2;
         const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
         if (packedDiff) {
           finalText = `${finalText}\n\n${packedDiff}`;
@@ -2311,7 +2386,7 @@ export async function runApplyEdits(
     }
 
     return {
-      text: finalText,
+      text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false,
     };
   }

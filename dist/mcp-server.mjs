@@ -2,6 +2,9 @@
 // agy-fast MCP Stdio Server (bundled zero-dependency ESM)
 
 
+// src/cli-runner.ts
+import { promises as fs6 } from "node:fs";
+
 // src/tools/apply-edits.ts
 import { isUtf8 } from "node:buffer";
 import { promises as fs3 } from "node:fs";
@@ -2733,6 +2736,7 @@ function getLineWindowOffsets(text, lineStarts, startLine, endLine) {
   return { windowStart, windowEnd };
 }
 var MAX_NEARBY_LINES = 26;
+var MAX_DRIFT_RECOVERY_LINES = 50;
 function formatNearbyLines(text, startLine, endLine) {
   if (startLine === void 0 && endLine === void 0) return "";
   const lines = text.split("\n");
@@ -2885,6 +2889,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     lineStarts.pop();
   }
   const spans = [];
+  const shiftedHunks = [];
   const errors = [];
   for (let idx = 0; idx < hunks.length; idx++) {
     const hunk = hunks[idx];
@@ -2941,6 +2946,31 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
           gPos = found + Math.max(1, normTarget.length);
         }
         if (globalOffsets.length > 0) {
+          if (!hunk.replaceAll && globalOffsets.length === 1) {
+            const uniqueOffset = globalOffsets[0];
+            const matchStartLine = offsetToLine(lineStarts, uniqueOffset);
+            const matchEndOffset = normTarget.length > 0 ? uniqueOffset + normTarget.length - 1 : uniqueOffset;
+            const matchEndLine = offsetToLine(lineStarts, matchEndOffset);
+            const reqStart = hunk.startLine !== void 0 ? Math.trunc(hunk.startLine) : 1;
+            const reqEnd = hunk.endLine !== void 0 ? Math.trunc(hunk.endLine) : Math.max(reqStart, lineStarts.length);
+            const driftLines = matchEndLine < reqStart ? reqStart - matchEndLine : matchStartLine > reqEnd ? matchStartLine - reqEnd : 0;
+            if (driftLines <= MAX_DRIFT_RECOVERY_LINES) {
+              const fromLabel = hunk.endLine === void 0 && reqStart > lineStarts.length ? `${reqStart}+` : reqStart === reqEnd ? `${reqStart}` : `${reqStart}-${reqEnd}`;
+              const toLabel = formatMatchLineRange(
+                lineStarts,
+                uniqueOffset,
+                normTarget.length
+              );
+              shiftedHunks.push(`L${fromLabel}->${toLabel}`);
+              spans.push({
+                start: uniqueOffset,
+                end: uniqueOffset + normTarget.length,
+                replacement: normReplacement,
+                hunkIndex: idx
+              });
+              continue;
+            }
+          }
           const hitLines = globalOffsets.map((o) => formatMatchLineRange(lineStarts, o, normTarget.length)).join(", ");
           let action = "choose bounds covering the intended matches.";
           if (globalOffsets.length === 1 && !hunk.replaceAll) {
@@ -2995,7 +3025,13 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     }
   }
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors
+    };
   }
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
   for (let i = 1; i < spans.length; i++) {
@@ -3009,7 +3045,13 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     }
   }
   if (errors.length > 0) {
-    return { newNormalized: normalizedContent, appliedMatches: 0, spans: [], errors };
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      spans: [],
+      shiftedHunks: [],
+      errors
+    };
   }
   const pieces = [];
   let cursor = 0;
@@ -3023,6 +3065,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
     newNormalized: pieces.join(""),
     appliedMatches: spans.length,
     spans,
+    shiftedHunks,
     errors: []
   };
 }
@@ -4229,6 +4272,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       lineDelta,
       created: false,
       isNoOp,
+      ...planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {},
       diffText
     });
   }
@@ -4274,7 +4318,8 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
-    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"})`;
+    const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
+    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
     return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
@@ -4388,6 +4433,7 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
     );
     let finalText = initialVerify.text;
     let appliedSection = initialVerify.appliedSection;
+    let spillFooter = "";
     if (initialVerify.verifyTruncated) {
       const rawOut = normalizeTerminalOutput(res.stdout);
       const rawErr = normalizeTerminalOutput(res.stderr);
@@ -4417,7 +4463,8 @@ ${rawVerifyBody}
           );
           const withFooter = `${reduced.text}${footer}`;
           if (Buffer.byteLength(withFooter, "utf8") <= DEFAULT_INLINE_MAX_BYTES) {
-            finalText = withFooter;
+            finalText = reduced.text;
+            spillFooter = footer;
             appliedSection = reduced.appliedSection;
           }
         }
@@ -4426,7 +4473,7 @@ ${rawVerifyBody}
     if (includeDiff && status === "PASS" && appliedSection === appliedFull) {
       const diffBlocks = plans.map((p) => p.diffText).filter((d) => Boolean(d));
       if (diffBlocks.length > 0) {
-        const remaining = DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - 2;
+        const remaining = DEFAULT_INLINE_MAX_BYTES - Buffer.byteLength(finalText, "utf8") - Buffer.byteLength(spillFooter, "utf8") - 2;
         const packedDiff = packCompactDiffsWithinBudget(diffBlocks, remaining);
         if (packedDiff) {
           finalText = `${finalText}
@@ -4436,7 +4483,7 @@ ${packedDiff}`;
       }
     }
     return {
-      text: finalText,
+      text: spillFooter ? `${finalText}${spillFooter}` : finalText,
       isError: false
     };
   }
@@ -6559,6 +6606,13 @@ async function runBatchSearch(input, options = {}) {
   const sepBytes = Buffer.byteLength(separator, "utf8") * Math.max(0, rawSections.length - 1);
   const rawCharLens = rawSections.map((s) => s.length);
   const rawByteLens = rawSections.map((s) => Buffer.byteLength(s, "utf8"));
+  const broadScanTip = '\n... [tip: for broad scans, use outputMode: "files_with_matches" or "count"]';
+  const broadScanTipBytes = Buffer.byteLength(broadScanTip, "utf8");
+  const overBaseChars = joined.length > maxChars;
+  const overBaseBytes = joinedBytes > maxBytes;
+  const hasBroadContentTruncation = executed.some(
+    (ex) => Boolean(ex.contentResult) && (ex.contentResult.truncated && ex.contentResult.totalMatches >= 40 || (overBaseChars || overBaseBytes) && (ex.contentResult.totalMatches >= 10 || ex.contentResult.totalMatches >= 4 && ex.text.length >= 1200))
+  );
   const renderFittedSections = (targetMaxChars, targetMaxBytes) => {
     const overChars = joined.length > targetMaxChars;
     const overBytes = joinedBytes > targetMaxBytes;
@@ -6591,8 +6645,27 @@ async function runBatchSearch(input, options = {}) {
     }
     return fitSectionsToByteBudget(finalSections, targetMaxChars, targetMaxBytes, separator);
   };
-  const initialText = renderFittedSections(maxChars, maxBytes);
-  const wasTruncated = joined.length > maxChars || joinedBytes > maxBytes || initialText !== joined;
+  const hasInlineFilesModeHint = (text) => text.includes('use outputMode: "files_with_matches"]');
+  const renderWithOptionalTip = (targetMaxChars, targetMaxBytes, allowShrinkForTip) => {
+    if (!allowShrinkForTip) {
+      if (hasBroadContentTruncation && !hasInlineFilesModeHint(initialFitted) && initialFitted.length + broadScanTip.length <= targetMaxChars && Buffer.byteLength(initialFitted, "utf8") + broadScanTipBytes <= targetMaxBytes) {
+        return `${initialFitted}${broadScanTip}`;
+      }
+      return initialFitted;
+    }
+    if (hasBroadContentTruncation && targetMaxChars >= 400 + broadScanTip.length && targetMaxBytes >= 400 + broadScanTipBytes) {
+      const fitted = renderFittedSections(
+        targetMaxChars - broadScanTip.length,
+        targetMaxBytes - broadScanTipBytes
+      );
+      if (!hasInlineFilesModeHint(fitted) && fitted.length + broadScanTip.length <= targetMaxChars && Buffer.byteLength(fitted, "utf8") + broadScanTipBytes <= targetMaxBytes) {
+        return `${fitted}${broadScanTip}`;
+      }
+    }
+    return renderFittedSections(targetMaxChars, targetMaxBytes);
+  };
+  const initialFitted = renderFittedSections(maxChars, maxBytes);
+  const wasTruncated = overBaseChars || overBaseBytes || initialFitted !== joined;
   if (wasTruncated) {
     const spillContent = joined.endsWith("\n") ? joined : `${joined}
 `;
@@ -6607,9 +6680,10 @@ async function runBatchSearch(input, options = {}) {
     if (reservation) {
       const footer = reservation.commit();
       if (footer) {
-        const reducedText = renderFittedSections(
+        const reducedText = renderWithOptionalTip(
           maxChars - reservation.footerChars,
-          maxBytes - reservation.footerBytes
+          maxBytes - reservation.footerBytes,
+          true
         );
         const withFooter = `${reducedText}${footer}`;
         if (withFooter.length <= maxChars && Buffer.byteLength(withFooter, "utf8") <= maxBytes) {
@@ -6619,7 +6693,7 @@ async function runBatchSearch(input, options = {}) {
     }
   }
   return {
-    text: initialText,
+    text: renderWithOptionalTip(maxChars, maxBytes, wasTruncated),
     isError: false
   };
 }
@@ -9597,6 +9671,8 @@ $ ${cmd}
 $ ${displayCmd}
 `;
   };
+  const fullModeTip = '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
+  const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
   const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed }) => {
     if (!result) {
       return { notRun: true, spec };
@@ -9623,6 +9699,9 @@ $ ${spec.command}
       byteSize: Buffer.byteLength(fullBlock, "utf8")
     };
   }) : null;
+  const hasPassingOutputInFullMode = outputMode === "full" && fullPreparedEntries !== null && fullPreparedEntries.some(
+    (entry, idx) => Boolean(outcomes[idx]?.passed) && !entry.notRun && entry.rawBody !== "(no output)"
+  );
   let compactPassPrepared = null;
   let compactFailPrepared = null;
   if (outputMode !== "full") {
@@ -9689,6 +9768,7 @@ $ ${spec.command}
     const availChars = Math.max(0, bodyBudget - totalSepChars);
     const availBytes = Math.max(0, bodyByteBudget - totalSepBytes);
     let truncated = false;
+    let fullModeTruncated = false;
     let blocks;
     if (outputMode === "full" && fullPreparedEntries) {
       const rawEntries = fullPreparedEntries.map((entry) => {
@@ -9703,13 +9783,19 @@ $ ${spec.command}
         }
         return entry;
       });
+      const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;
+      const canReserveFullTip = willTruncateFull && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
+      const reserveTipChars = canReserveFullTip ? fullModeTip.length : 0;
+      const reserveTipBytes = canReserveFullTip ? fullModeTipBytes : 0;
       const fullCharBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.charSize),
-        availChars
+        Math.max(0, availChars - reserveTipChars)
       );
       const fullByteBudgets = computeWaterFillBudgets(
         rawEntries.map((e) => e.byteSize),
-        availBytes
+        Math.max(0, availBytes - reserveTipBytes)
       );
       blocks = rawEntries.map((entry, idx) => {
         if (entry.notRun) return entry.block;
@@ -9719,6 +9805,7 @@ $ ${spec.command}
           return entry.fullBlock;
         }
         truncated = true;
+        fullModeTruncated = true;
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
@@ -9917,17 +10004,21 @@ $ ${spec.command}
         }
       }
     }
+    const appendFullTip = outputMode === "full" && fullModeTruncated && hasPassingOutputInFullMode && bodyBudget >= 400 + fullModeTip.length && bodyByteBudget >= 400 + fullModeTipBytes;
     const nonEmptyBlocks = blocks.filter((b) => b.length > 0);
     const rawJoined = nonEmptyBlocks.join(separator);
     const fittedBlocks = fitSectionsToByteBudget(
       nonEmptyBlocks,
-      bodyBudget,
-      bodyByteBudget,
+      appendFullTip ? Math.max(0, bodyBudget - fullModeTip.length) : bodyBudget,
+      appendFullTip ? Math.max(0, bodyByteBudget - fullModeTipBytes) : bodyByteBudget,
       separator,
       "head-tail"
     );
     if (fittedBlocks !== rawJoined) truncated = true;
-    const assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    let assembled = `${summaryHeader}${separator}${fittedBlocks}`;
+    if (appendFullTip && assembled.length + fullModeTip.length <= targetMaxChars && Buffer.byteLength(assembled, "utf8") + fullModeTipBytes <= targetMaxBytes) {
+      assembled = `${assembled}${fullModeTip}`;
+    }
     let text = truncateWithNotice(assembled, targetMaxChars);
     if (text !== assembled) truncated = true;
     const byteCapped = truncateWithByteNotice(text, targetMaxBytes);
@@ -10029,16 +10120,17 @@ function formatCliUsage() {
     "  outline | quick_outline <file...> [--cwd <dir>] [--max-chars <N>]",
     "  slice   | read_slices   <path:start-end,...> [--outline <file>] [--cwd <dir>]",
     "  search  | batch_search  [--text <p>] [--regex <p>] [--glob <p>] [--fuzzy <p>] [--git <cmd>]",
-    "                          [--pattern <p>] [--type text|regex|glob|fuzzy|git]",
+    "                          [--pattern|--query <p>] [--type text|regex|glob|fuzzy|git]",
     "                          [--path <dir>] [--file-type <t>] [--glob-filter <g>]",
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
-    "                          [--context <0..5>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
+    "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>]",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] (JSON via --json or stdin)",
+    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] (JSON via --json, --file/--from-file, or stdin)",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
+    "  --file|--from-file <p>  Read tool arguments JSON from a UTF-8 file",
     "  --stdin                 Read tool arguments JSON from stdin (or pipe/heredoc with no positional args)",
     "  --cwd <dir>             Override working directory (defaults to shell CWD)",
     "  --max-chars <N>         Override output character cap (hard UTF-8 ceiling <= 8800 bytes)"
@@ -10185,14 +10277,18 @@ var VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--cwd",
   "--max-chars",
   "--json",
+  "--file",
+  "--from-file",
   "--text",
   "--regex",
   "--glob",
   "--fuzzy",
   "--git",
   "--pattern",
+  "--query",
   "--type",
   "--path",
+  "--paths",
   "--file-type",
   "--glob-filter",
   "--output-mode",
@@ -10206,6 +10302,13 @@ var VALUE_LONG_FLAGS = /* @__PURE__ */ new Set([
   "--verify-timeout",
   "--max-verify-chars"
 ]);
+var VALID_FLAGS_HINT = {
+  batch_search: "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
+  quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
+  read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
+  apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
+  run_checks: "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin"
+};
 function parseToolFlags(tool, rawArgs) {
   const opts = {
     showHelp: false,
@@ -10279,7 +10382,21 @@ function parseToolFlags(tool, rawArgs) {
       continue;
     }
     if (arg === "--json") {
+      if (opts.jsonRaw !== void 0) {
+        throw new Error("Cannot pass '--json' more than once.");
+      }
       opts.jsonRaw = consumeValue();
+      continue;
+    }
+    if (arg === "--file" || arg === "--from-file") {
+      if (opts.inputFile !== void 0) {
+        throw new Error("Cannot pass '--file'/'--from-file' more than once.");
+      }
+      const val = consumeValue();
+      if (!val.trim()) {
+        throw new Error(`Missing file path after ${arg}`);
+      }
+      opts.inputFile = val;
       continue;
     }
     if (arg === "--stdin") {
@@ -10317,12 +10434,12 @@ function parseToolFlags(tool, rawArgs) {
         pendingType = rawType;
         continue;
       }
-      if (arg === "--pattern") {
+      if (arg === "--pattern" || arg === "--query" || arg === "-q") {
         const explicit = pendingType !== void 0;
         pushScopedQuery({ type: pendingType ?? "text", pattern: consumeValue() }, explicit);
         continue;
       }
-      if (arg === "--path" || arg === "-p") {
+      if (arg === "--path" || arg === "--paths" || arg === "-p") {
         pendingMods.path = consumeValue();
         continue;
       }
@@ -10423,7 +10540,9 @@ function parseToolFlags(tool, rawArgs) {
       }
     }
     if (arg.startsWith("-")) {
-      throw new Error(`Unknown option '${rawArg}' for '${tool}'. Run with '--cli --help' for usage.`);
+      throw new Error(
+        `Unknown option '${rawArg}' for '${tool}'. Valid flags: ${VALID_FLAGS_HINT[tool]}. Run with '--cli --help' for usage.`
+      );
     }
     if (tool === "batch_search") {
       const explicit = pendingType !== void 0;
@@ -10469,13 +10588,97 @@ async function runAgyFastCli(argv, io = {}) {
 `);
     return 0;
   }
-  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0;
+  const hasShorthandArgs = opts.positionals.length > 0 || opts.searchQueries.length > 0 || opts.outlineFiles.length > 0 || opts.trailingSearchType !== void 0 || Object.keys(opts.trailingSearchMods).length > 0;
   let jsonInput = null;
   try {
+    const explicitJsonSources = [
+      opts.jsonRaw !== void 0,
+      opts.inputFile !== void 0,
+      opts.explicitStdin
+    ].filter(Boolean).length;
+    if (explicitJsonSources > 1) {
+      throw new Error("Cannot combine '--json', '--file'/'--from-file', and '--stdin'.");
+    }
+    if (explicitJsonSources > 0 && hasShorthandArgs) {
+      throw new Error(
+        "Cannot combine JSON input ('--json'/'--file'/'--from-file'/'--stdin') with positional arguments or shorthand query/outline flags."
+      );
+    }
     if (opts.jsonRaw !== void 0) {
-      jsonInput = parseJsonPayload(opts.jsonRaw, tool);
+      jsonInput = parseJsonPayload(opts.jsonRaw.replace(/^\uFEFF/, ""), tool);
+    } else if (opts.inputFile !== void 0) {
+      const trimmedInputFile = opts.inputFile.trim();
+      const fileBaseDir = opts.cwd?.trim() ? resolvePath(opts.cwd.trim(), defaultCwd) : defaultCwd;
+      let resolvedFile = resolvePath(trimmedInputFile, fileBaseDir);
+      const fallbackFile = resolvePath(trimmedInputFile, defaultCwd);
+      if (fallbackFile !== resolvedFile) {
+        try {
+          await fs6.access(resolvedFile);
+        } catch (err) {
+          const code = err?.code;
+          if (code === "ENOENT") {
+            try {
+              await fs6.access(fallbackFile);
+              resolvedFile = fallbackFile;
+            } catch {
+            }
+          }
+        }
+      }
+      const preStat = await fs6.stat(resolvedFile);
+      if (!preStat.isFile()) {
+        throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+      }
+      if (preStat.size > MAX_CLI_STDIN_BYTES) {
+        throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+      }
+      let fh;
+      try {
+        fh = await fs6.open(resolvedFile, "r");
+      } catch (err) {
+        if (err?.code === "EISDIR") {
+          throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+        }
+        throw err;
+      }
+      let rawBuf;
+      try {
+        const st = await fh.stat();
+        if (!st.isFile()) {
+          throw new Error(`--file path is not a regular file: ${opts.inputFile}`);
+        }
+        if (st.size > MAX_CLI_STDIN_BYTES) {
+          throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+        }
+        const chunks = [];
+        let total = 0;
+        const chunkBuf = Buffer.allocUnsafe(65536);
+        while (true) {
+          const { bytesRead } = await fh.read(chunkBuf, 0, chunkBuf.length, null);
+          if (bytesRead === 0) break;
+          total += bytesRead;
+          if (total > MAX_CLI_STDIN_BYTES) {
+            throw new Error(`--file payload exceeds ${MAX_CLI_STDIN_BYTES} bytes limit`);
+          }
+          chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+        }
+        rawBuf = Buffer.concat(chunks, total);
+      } finally {
+        await fh.close();
+      }
+      const utf16 = detectUtf16Bom(rawBuf);
+      if (utf16) {
+        throw new Error(
+          `--file payload is encoded as ${utf16}; save as UTF-8 (e.g. Set-Content -Encoding utf8 in PowerShell): ${opts.inputFile}`
+        );
+      }
+      const fileText = rawBuf.toString("utf8").replace(/^\uFEFF/, "").trim();
+      if (!fileText) {
+        throw new Error(`--file payload is empty: ${opts.inputFile}`);
+      }
+      jsonInput = parseJsonPayload(fileText, tool);
     } else if (opts.explicitStdin || !hasShorthandArgs) {
-      const stdinText = (await readStdinText(stdin, opts.explicitStdin)).trim();
+      const stdinText = (await readStdinText(stdin, opts.explicitStdin)).replace(/^\uFEFF/, "").trim();
       if (stdinText) {
         jsonInput = parseJsonPayload(stdinText, tool);
       }
@@ -10486,7 +10689,9 @@ async function runAgyFastCli(argv, io = {}) {
     return 1;
   }
   let result;
-  const effectiveCwd = opts.cwd ?? (typeof jsonInput?.cwd === "string" ? jsonInput.cwd : defaultCwd);
+  const jsonCwd = typeof jsonInput?.cwd === "string" && jsonInput.cwd.trim().length > 0 ? jsonInput.cwd.trim() : void 0;
+  const rawCwd = opts.cwd?.trim() || jsonCwd;
+  const effectiveCwd = rawCwd ? resolvePath(rawCwd, defaultCwd) : defaultCwd;
   if (tool === "batch_search") {
     let payload;
     if (jsonInput) {
@@ -10506,7 +10711,7 @@ async function runAgyFastCli(argv, io = {}) {
       ].map((q) => applySearchModifiers(q, opts.trailingSearchMods));
       if (queries.length === 0) {
         stderr.write(
-          "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, or JSON on stdin).\n"
+          "Error: 'search' requires at least one query (--text/--regex/--glob/--fuzzy/--git/--pattern, --json, --file, or JSON on stdin).\n"
         );
         return 1;
       }
@@ -10565,7 +10770,7 @@ async function runAgyFastCli(argv, io = {}) {
   } else if (tool === "apply_edits") {
     if (!jsonInput) {
       stderr.write(
-        `Error: 'edit' requires JSON input via --json or stdin (e.g. {"edits":[...],"bestEffort":true}).
+        `Error: 'edit' requires JSON input via --json, --file, or stdin (e.g. {"edits":[...],"bestEffort":true}).
 `
       );
       return 1;
@@ -10623,7 +10828,7 @@ function shouldCliExitNonZero(tool, result) {
 }
 
 // src/mcp-server-core.ts
-import fs8 from "node:fs";
+import fs9 from "node:fs";
 import os5 from "node:os";
 import path9 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -11269,7 +11474,7 @@ ${serialized}`);
 };
 
 // src/utils/host-compat.ts
-import fs6 from "node:fs";
+import fs7 from "node:fs";
 import os4 from "node:os";
 import path7 from "node:path";
 var HOST_COMPAT_RULES = [
@@ -11546,7 +11751,7 @@ function getConfigPath(env = process.env) {
 }
 function readSavedEditsFormatSync(env = process.env) {
   try {
-    const raw = fs6.readFileSync(getConfigPath(env), "utf8");
+    const raw = fs7.readFileSync(getConfigPath(env), "utf8");
     const parsed = JSON.parse(raw);
     return parseEditsFormatMode(parsed?.editsFormat) ?? void 0;
   } catch {
@@ -11555,7 +11760,7 @@ function readSavedEditsFormatSync(env = process.env) {
 }
 
 // src/utils/session-workspace.ts
-import fs7 from "node:fs";
+import fs8 from "node:fs";
 import path8 from "node:path";
 
 // src/utils/snapshot.ts
@@ -11600,7 +11805,7 @@ function isFullAbsolutePath(dirPath) {
 function canonicalizeDirSync(dirPath) {
   const resolved = path8.resolve(dirPath);
   try {
-    return typeof fs7.realpathSync.native === "function" ? fs7.realpathSync.native(resolved) : fs7.realpathSync(resolved);
+    return typeof fs8.realpathSync.native === "function" ? fs8.realpathSync.native(resolved) : fs8.realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -11631,7 +11836,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
         if (!allowLinkedDevCheckout) {
           return trimmedEnvRoot;
         }
-        const isDevCheckout = fs7.existsSync(
+        const isDevCheckout = fs8.existsSync(
           path8.join(canonEnvRoot, "src", "mcp-server.ts")
         );
         if (!isDevCheckout || isSameOrSubdir(resolvedCandidate, resolvedEnvRoot) || isInstalledPluginPath(resolvedCandidate)) {
@@ -11643,7 +11848,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
   const resolvedScriptRoot = path8.resolve(scriptPluginRoot);
   const canonScriptRoot = canonicalizeDirSync(resolvedScriptRoot);
   if (isSameOrSubdir(canonCandidate, canonScriptRoot)) {
-    const isRuntimeOnlyInstall = fs7.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs7.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
+    const isRuntimeOnlyInstall = fs8.existsSync(path8.join(canonScriptRoot, "plugin.json")) && !fs8.existsSync(path8.join(canonScriptRoot, "src", "mcp-server.ts"));
     if (isInstalledPluginPath(resolvedCandidate) || isInstalledPluginPath(canonScriptRoot) || isRuntimeOnlyInstall) {
       return scriptPluginRoot;
     }
@@ -11876,6 +12081,129 @@ function detectNonWorkspaceCwd(env, currentCwd) {
 function detectPluginInstallCwd(env, currentCwd, scriptPluginRoot) {
   return detectPluginInstallDir(currentCwd, scriptPluginRoot, env);
 }
+function parseMaybeArrayForCwdCheck(raw, allowBareString = false) {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Array.isArray(parsed) ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    if (allowBareString) return [trimmed];
+  }
+  return null;
+}
+function extractLineRangePathPrefix(spec) {
+  const trimmed = spec.trim();
+  const colonIdx = trimmed.lastIndexOf(":");
+  if (colonIdx <= 0) return "";
+  const suffix = trimmed.slice(colonIdx + 1);
+  if (!/^\d+(?:-\d+)?(?:\s*,\s*\d+(?:-\d+)?)*$/.test(suffix)) return "";
+  return trimmed.slice(0, colonIdx).trim();
+}
+function nearestExistingDirSync(targetPath) {
+  let cur = path9.resolve(targetPath);
+  for (let depth = 0; depth < 32; depth++) {
+    try {
+      const st = fs9.statSync(cur);
+      if (st.isDirectory()) return cur;
+      const parent = path9.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    } catch {
+      const parent = path9.dirname(cur);
+      if (parent === cur) return null;
+      cur = parent;
+    }
+  }
+  return null;
+}
+function inferCwdFromExplicitAbsoluteTargets(toolName, args) {
+  const absTargets = [];
+  if (toolName === "quick_outline") {
+    const rawPaths = args.paths !== void 0 ? args.paths : args.outlines !== void 0 ? args.outlines : args.files;
+    const paths = parseMaybeArrayForCwdCheck(rawPaths, true);
+    if (!paths || paths.length === 0) return null;
+    for (const item of paths) {
+      if (typeof item !== "string" || !isFullAbsolutePath(item.trim())) return null;
+      absTargets.push(item.trim());
+    }
+  } else if (toolName === "read_slices") {
+    const outlines = args.outlines !== void 0 ? parseMaybeArrayForCwdCheck(args.outlines, true) : [];
+    const slices = args.slices !== void 0 ? parseMaybeArrayForCwdCheck(args.slices, false) : [];
+    const lineRanges = args.lineRanges !== void 0 ? parseMaybeArrayForCwdCheck(args.lineRanges, true) : [];
+    if (!outlines || !slices || !lineRanges) return null;
+    if (outlines.length === 0 && slices.length === 0 && lineRanges.length === 0) return null;
+    for (const o of outlines) {
+      if (typeof o !== "string" || !isFullAbsolutePath(o.trim())) return null;
+      absTargets.push(o.trim());
+    }
+    for (const s of slices) {
+      if (typeof s === "string") {
+        const p2 = extractLineRangePathPrefix(s);
+        if (!p2 || !isFullAbsolutePath(p2)) return null;
+        absTargets.push(p2);
+        continue;
+      }
+      if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+      const p = s.path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+    for (const lr of lineRanges) {
+      if (typeof lr !== "string") return null;
+      const p = extractLineRangePathPrefix(lr);
+      if (!p || !isFullAbsolutePath(p)) return null;
+      absTargets.push(p);
+    }
+  } else if (toolName === "apply_edits") {
+    const hasVerify = args.verify !== void 0 && args.verify !== null && (typeof args.verify !== "string" || args.verify.trim() !== "");
+    if (hasVerify) {
+      if (typeof args.verify === "object" && !Array.isArray(args.verify) && typeof args.verify.cwd === "string" && isFullAbsolutePath(args.verify.cwd.trim())) {
+        absTargets.push(args.verify.cwd.trim());
+      } else {
+        return null;
+      }
+    }
+    const edits = parseMaybeArrayForCwdCheck(args.edits, false);
+    if (!edits || edits.length === 0) return null;
+    for (const e of edits) {
+      if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+      const p = e.path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+  } else if (toolName === "batch_search") {
+    const queries = parseMaybeArrayForCwdCheck(args.queries, false);
+    if (!queries || queries.length === 0) return null;
+    for (const q of queries) {
+      if (!q || typeof q !== "object" || Array.isArray(q)) return null;
+      const p = q.path;
+      if (typeof p !== "string" || !isFullAbsolutePath(p.trim())) return null;
+      absTargets.push(p.trim());
+    }
+  } else if (toolName === "run_checks") {
+    const commands = parseMaybeArrayForCwdCheck(args.commands, false);
+    if (!commands || commands.length === 0) return null;
+    for (const c of commands) {
+      if (!c || typeof c !== "object" || Array.isArray(c)) return null;
+      const cCwd = c.cwd;
+      if (typeof cCwd !== "string" || !isFullAbsolutePath(cCwd.trim())) return null;
+      absTargets.push(cCwd.trim());
+    }
+  }
+  if (absTargets.length === 0) return null;
+  for (const target of absTargets) {
+    const dir = nearestExistingDirSync(target);
+    if (dir) return dir;
+  }
+  return null;
+}
 function buildApplyEditsToolDefinition(compat) {
   const preferStringEdits = compat.editsFormat === "string";
   const editsSchema = preferStringEdits ? {
@@ -11951,7 +12279,7 @@ function createAgyFastServer(options = {}) {
     configEditsFormat: savedEditsFormat
   });
   let defaultCwd;
-  const resolveToolArgs = (args) => {
+  const resolveToolArgs = (toolName, args) => {
     if (args.cwd !== void 0 && args.cwd !== null && typeof args.cwd !== "string") {
       return {
         ok: false,
@@ -11973,6 +12301,13 @@ function createAgyFastServer(options = {}) {
         scriptPluginRoot
       );
       if (pluginFallbackDir) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred }
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started inside the plugin directory (${pluginFallbackDir}). Pass the active workspace root explicitly in 'cwd'.`
@@ -11980,6 +12315,13 @@ function createAgyFastServer(options = {}) {
       }
       const nonWorkspace = detectNonWorkspaceCwd(env, getProcessCwd());
       if (nonWorkspace) {
+        const inferred = inferCwdFromExplicitAbsoluteTargets(toolName, args);
+        if (inferred) {
+          return {
+            ok: true,
+            value: { ...args, cwd: inferred }
+          };
+        }
         return {
           ok: false,
           error: `Error: 'cwd' is required because this host did not report a workspace root via MCP roots/list and the MCP server started in ${nonWorkspace.place} (${nonWorkspace.dir}), which is not a workspace. Pass the active workspace root explicitly in 'cwd'.`
@@ -12041,7 +12383,7 @@ function createAgyFastServer(options = {}) {
     onWorkspaceRoots: (paths) => {
       for (const candidate of paths) {
         try {
-          if (fs8.statSync(candidate).isDirectory()) {
+          if (fs9.statSync(candidate).isDirectory()) {
             defaultCwd = candidate;
             return;
           }
@@ -12093,7 +12435,7 @@ function createAgyFastServer(options = {}) {
         }
       }),
       async (args) => {
-        const resolved = resolveToolArgs(args);
+        const resolved = resolveToolArgs("batch_search", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         return runBatchSearch(resolved.value);
       }
@@ -12103,7 +12445,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       () => applySchemaCompat(buildApplyEditsToolDefinition(hostCompat)),
       async (args) => {
-        const resolved = resolveToolArgs(args);
+        const resolved = resolveToolArgs("apply_edits", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         return runApplyEdits(resolved.value);
       }
@@ -12154,7 +12496,7 @@ function createAgyFastServer(options = {}) {
         }
       }),
       async (args) => {
-        const resolved = resolveToolArgs(args);
+        const resolved = resolveToolArgs("read_slices", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         return runReadSlices(resolved.value);
       }
@@ -12181,7 +12523,7 @@ function createAgyFastServer(options = {}) {
         }
       }),
       async (args) => {
-        const resolved = resolveToolArgs(args);
+        const resolved = resolveToolArgs("quick_outline", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         return runQuickOutline(resolved.value);
       }
@@ -12220,7 +12562,7 @@ function createAgyFastServer(options = {}) {
         }
       }),
       async (args) => {
-        const resolved = resolveToolArgs(args);
+        const resolved = resolveToolArgs("run_checks", args);
         if (!resolved.ok) return { text: resolved.error, isError: true };
         return runChecks(resolved.value);
       }
