@@ -7258,50 +7258,155 @@ function extractPythonSymbols(lines) {
     while (idx < s.length) {
       const ch = s[idx];
       if (ch === "\\" && idx + 1 < s.length) {
-        out += ch + s[idx + 1];
+        const next = s[idx + 1];
+        if (next === "\n" || next === "\r") return null;
+        out += ch + next;
         idx += 2;
         continue;
       }
       if (ch === q) {
-        return idx === s.length - 1 ? out : null;
+        return idx === s.length - 1 && !/[\r\n\t\x00-\x1f]/.test(out) ? out : null;
       }
-      if (ch === "\n" || ch === "\r") return null;
+      if (ch === "\n" || ch === "\r" || ch === "	") return null;
       out += ch;
       idx++;
     }
     return null;
   };
-  const splitTopLevelPythonArgs = (argsText) => {
-    const parts = [];
-    let quote = null;
-    let depth = 0;
-    let start = 0;
-    for (let k = 0; k < argsText.length; k++) {
-      const ch = argsText[k];
-      if (quote) {
-        if (ch === "\\" && k + 1 < argsText.length) {
-          k++;
+  const matchPythonStringStart = (text, pos) => {
+    let quoteStart = -1;
+    let isFString = false;
+    const ch = text[pos];
+    if (ch === "'" || ch === '"') {
+      quoteStart = pos;
+    } else if (pos === 0 || !/[A-Za-z0-9_]/.test(text[pos - 1])) {
+      const p2 = text.slice(pos, pos + 2).toLowerCase();
+      if ((p2 === "rf" || p2 === "fr" || p2 === "rb" || p2 === "br") && (text[pos + 2] === "'" || text[pos + 2] === '"')) {
+        quoteStart = pos + 2;
+        isFString = p2.includes("f");
+      } else {
+        const p1 = (ch ?? "").toLowerCase();
+        if ((p1 === "r" || p1 === "u" || p1 === "b" || p1 === "f") && (text[pos + 1] === "'" || text[pos + 1] === '"')) {
+          quoteStart = pos + 1;
+          isFString = p1 === "f";
+        }
+      }
+    }
+    if (quoteStart < 0) return null;
+    const qChar = text[quoteStart];
+    const triple = qChar === "'" ? "'''" : '"""';
+    if (text.startsWith(triple, quoteStart)) {
+      return { nextIdx: quoteStart + 3, quote: triple, isFString };
+    }
+    return { nextIdx: quoteStart + 1, quote: qChar, isFString };
+  };
+  const stepPythonLexFrame = (text, pos, stack) => {
+    const top = stack[stack.length - 1];
+    const ch = text[pos];
+    if (top.kind === "string") {
+      if (ch === "\\" && pos + 1 < text.length) {
+        return pos + 2;
+      }
+      if (top.isFString && ch === "{") {
+        if (text[pos + 1] === "{") return pos + 2;
+        stack.push({ kind: "expr", braceDepth: 1, parenDepth: 0 });
+        return pos + 1;
+      }
+      if (top.isFString && ch === "}" && text[pos + 1] === "}") {
+        return pos + 2;
+      }
+      if (top.quote.length === 3) {
+        if (text.startsWith(top.quote, pos)) {
+          stack.pop();
+          return pos + 3;
+        }
+        return pos + 1;
+      }
+      if (ch === top.quote) {
+        stack.pop();
+        return pos + 1;
+      }
+      if (ch === "\n" || ch === "\r") {
+        stack.pop();
+        return pos + 1;
+      }
+      return pos + 1;
+    }
+    if (ch === "#") {
+      let next = pos + 1;
+      while (next < text.length && text[next] !== "\n") next++;
+      return next;
+    }
+    const strStart = matchPythonStringStart(text, pos);
+    if (strStart) {
+      stack.push({
+        kind: "string",
+        quote: strStart.quote,
+        isFString: strStart.isFString
+      });
+      return strStart.nextIdx;
+    }
+    if (top.braceDepth === 1 && top.parenDepth === 0 && ch === ":" && text[pos + 1] !== "=") {
+      let specDepth = 1;
+      let next = pos + 1;
+      while (next < text.length && specDepth > 0) {
+        if (text[next] === "\\" && next + 1 < text.length) {
+          next += 2;
           continue;
         }
-        if (quote.length === 3) {
-          if (argsText.startsWith(quote, k)) {
-            quote = null;
-            k += 2;
-          }
-        } else if (ch === quote) {
-          quote = null;
-        }
+        if (text[next] === "{") specDepth++;
+        else if (text[next] === "}") specDepth--;
+        next++;
+      }
+      if (specDepth === 0) {
+        stack.pop();
+      }
+      return next;
+    }
+    if (ch === "(" || ch === "[") {
+      top.parenDepth++;
+      return pos + 1;
+    }
+    if (ch === ")" || ch === "]") {
+      top.parenDepth = Math.max(0, top.parenDepth - 1);
+      return pos + 1;
+    }
+    if (ch === "{") {
+      top.braceDepth++;
+      return pos + 1;
+    }
+    if (ch === "}") {
+      top.braceDepth--;
+      if (top.braceDepth === 0) {
+        stack.pop();
+      }
+      return pos + 1;
+    }
+    return pos + 1;
+  };
+  const splitTopLevelPythonArgs = (argsText) => {
+    const parts = [];
+    const lexStack = [];
+    let depth = 0;
+    let start = 0;
+    let k = 0;
+    while (k < argsText.length) {
+      if (lexStack.length > 0) {
+        k = stepPythonLexFrame(argsText, k, lexStack);
         continue;
       }
-      if (argsText.startsWith("'''", k)) {
-        quote = "'''";
-        k += 2;
-      } else if (argsText.startsWith('"""', k)) {
-        quote = '"""';
-        k += 2;
-      } else if (ch === "'" || ch === '"') {
-        quote = ch;
-      } else if (ch === "(" || ch === "[" || ch === "{") {
+      const strStart = matchPythonStringStart(argsText, k);
+      if (strStart) {
+        lexStack.push({
+          kind: "string",
+          quote: strStart.quote,
+          isFString: strStart.isFString
+        });
+        k = strStart.nextIdx;
+        continue;
+      }
+      const ch = argsText[k];
+      if (ch === "(" || ch === "[" || ch === "{") {
         depth++;
       } else if (ch === ")" || ch === "]" || ch === "}") {
         depth = Math.max(0, depth - 1);
@@ -7310,6 +7415,7 @@ function extractPythonSymbols(lines) {
         if (seg) parts.push(seg);
         start = k + 1;
       }
+      k++;
     }
     const tail = argsText.slice(start).trim();
     if (tail) parts.push(tail);
@@ -7322,6 +7428,67 @@ function extractPythonSymbols(lines) {
     const skipToLineEnd = () => {
       while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
       if (rawBlock[i] === "\n") i++;
+      atLineStart = true;
+    };
+    const skipDecoratorExpression = () => {
+      const lexStack = [];
+      let exprDepth = 0;
+      while (i < rawBlock.length) {
+        if (lexStack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, lexStack);
+          continue;
+        }
+        const cur = rawBlock[i];
+        if (cur === "\n") {
+          i++;
+          if (exprDepth === 0) {
+            atLineStart = true;
+            return;
+          }
+          continue;
+        }
+        if (cur === "\r") {
+          i++;
+          if (rawBlock[i] === "\n") i++;
+          if (exprDepth === 0) {
+            atLineStart = true;
+            return;
+          }
+          continue;
+        }
+        if (cur === "#") {
+          while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
+          continue;
+        }
+        if (cur === "\\") {
+          if (rawBlock[i + 1] === "\n") {
+            i += 2;
+            continue;
+          }
+          if (rawBlock[i + 1] === "\r" && rawBlock[i + 2] === "\n") {
+            i += 3;
+            continue;
+          }
+          i++;
+          continue;
+        }
+        const strStart = matchPythonStringStart(rawBlock, i);
+        if (strStart) {
+          lexStack.push({
+            kind: "string",
+            quote: strStart.quote,
+            isFString: strStart.isFString
+          });
+          i = strStart.nextIdx;
+          continue;
+        }
+        if (cur === "(" || cur === "[" || cur === "{") {
+          exprDepth++;
+        } else if (cur === ")" || cur === "]" || cur === "}") {
+          exprDepth = Math.max(0, exprDepth - 1);
+        }
+        i++;
+      }
       atLineStart = true;
     };
     while (i < rawBlock.length) {
@@ -7341,7 +7508,7 @@ function extractPythonSymbols(lines) {
       }
       if (!atLineStart || ch !== "@") {
         atLineStart = false;
-        skipToLineEnd();
+        skipDecoratorExpression();
         continue;
       }
       i++;
@@ -7353,42 +7520,30 @@ function extractPythonSymbols(lines) {
       }
       const compactName = rawBlock.slice(nameStart, i).replace(/\s+/g, "");
       if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(compactName)) {
-        skipToLineEnd();
+        skipDecoratorExpression();
         continue;
       }
       while (i < rawBlock.length && (rawBlock[i] === " " || rawBlock[i] === "	")) i++;
-      if (rawBlock[i] !== "(") {
-        parsed.push({ name: compactName });
-        skipToLineEnd();
+      const nextCh = rawBlock[i];
+      if (nextCh !== "(") {
+        if (nextCh === void 0 || nextCh === "\n" || nextCh === "\r" || nextCh === "#") {
+          parsed.push({ name: compactName });
+        }
+        skipDecoratorExpression();
         continue;
       }
       i++;
       let parenDepth = 1;
-      let quote = null;
+      const lexStack = [];
       const argChunks = [];
       let segStart = i;
       let closed = false;
       while (i < rawBlock.length && parenDepth > 0) {
-        const cur = rawBlock[i];
-        if (quote) {
-          if (cur === "\\" && i + 1 < rawBlock.length) {
-            i += 2;
-            continue;
-          }
-          if (quote.length === 3) {
-            if (rawBlock.startsWith(quote, i)) {
-              quote = null;
-              i += 3;
-              continue;
-            }
-          } else if (cur === quote) {
-            quote = null;
-            i++;
-            continue;
-          }
-          i++;
+        if (lexStack.length > 0) {
+          i = stepPythonLexFrame(rawBlock, i, lexStack);
           continue;
         }
+        const cur = rawBlock[i];
         if (cur === "#") {
           argChunks.push(rawBlock.slice(segStart, i));
           while (i < rawBlock.length && rawBlock[i] !== "\n") i++;
@@ -7399,19 +7554,14 @@ function extractPythonSymbols(lines) {
           segStart = i;
           continue;
         }
-        if (rawBlock.startsWith("'''", i)) {
-          quote = "'''";
-          i += 3;
-          continue;
-        }
-        if (rawBlock.startsWith('"""', i)) {
-          quote = '"""';
-          i += 3;
-          continue;
-        }
-        if (cur === "'" || cur === '"') {
-          quote = cur;
-          i++;
+        const strStart = matchPythonStringStart(rawBlock, i);
+        if (strStart) {
+          lexStack.push({
+            kind: "string",
+            quote: strStart.quote,
+            isFString: strStart.isFString
+          });
+          i = strStart.nextIdx;
           continue;
         }
         if (cur === "(") {
@@ -7430,20 +7580,33 @@ function extractPythonSymbols(lines) {
       if (closed) {
         parsed.push({ name: compactName, args: argChunks.join("") });
       }
-      skipToLineEnd();
+      skipDecoratorExpression();
     }
     return parsed;
   };
+  const NON_ROUTE_RECEIVER_SEGMENTS = /* @__PURE__ */ new Set([
+    "mock",
+    "mocker",
+    "responses",
+    "respx",
+    "httpretty"
+  ]);
+  const MAX_ROUTE_PATH_LEN = 100;
   const extractPythonDecoratorDetail = (fromIdx, toIdx) => {
     if (fromIdx >= toIdx) return void 0;
     const decorators = parsePythonDecorators(lines.slice(fromIdx, toIdx).join("\n"));
     if (decorators.length === 0) return void 0;
     const tags = [];
     for (const dec of decorators) {
-      const routeMatch = /\.(route|api_route|get|post|put|delete|patch|options|head)$/i.exec(
+      const routeMatch = /^(.+)\.(route|api_route|get|post|put|delete|patch|options|head)$/.exec(
         dec.name
       );
       if (!routeMatch || dec.args === void 0) continue;
+      const receiver = routeMatch[1];
+      const receiverSegments = receiver.split(".");
+      if (receiver === "cache" || receiverSegments.some((seg) => NON_ROUTE_RECEIVER_SEGMENTS.has(seg))) {
+        continue;
+      }
       const topArgs = splitTopLevelPythonArgs(dec.args);
       let routePath = null;
       let kwMethodsExpr = null;
@@ -7460,8 +7623,9 @@ function extractPythonSymbols(lines) {
       if (routePath === null && topArgs[0] && !/^[A-Za-z_]\w*\s*=/.test(topArgs[0])) {
         routePath = extractPythonStringLiteral(topArgs[0]);
       }
-      if (!routePath) continue;
-      const verb = routeMatch[1].toLowerCase();
+      if (!routePath || !routePath.startsWith("/")) continue;
+      const displayPath = routePath.length > MAX_ROUTE_PATH_LEN ? `${routePath.slice(0, MAX_ROUTE_PATH_LEN - 3)}...` : routePath;
+      const verb = routeMatch[2];
       let methodLabel = verb === "route" || verb === "api_route" ? "" : verb.toUpperCase();
       if (!methodLabel && kwMethodsExpr) {
         const inner = kwMethodsExpr.slice(1, -1);
@@ -7470,7 +7634,7 @@ function extractPythonSymbols(lines) {
           methodLabel = methods.join("|");
         }
       }
-      tags.push(methodLabel ? `route ${methodLabel} ${routePath}` : `route ${routePath}`);
+      tags.push(methodLabel ? `route ${methodLabel} ${displayPath}` : `route ${displayPath}`);
       if (tags.length >= 2) break;
     }
     if (tags.length === 0) {

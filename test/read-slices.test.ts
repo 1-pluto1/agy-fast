@@ -1430,4 +1430,102 @@ describe("read_slices", () => {
       await fs.rm(pyDir, { recursive: true, force: true });
     }
   });
+
+  it("rejects non-route mock/cache decorators, backslash-newline continuations, PEP 614 spoofing, and supports PEP 701 f-strings + route length cap", async () => {
+    const pyDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-py-routes-edge-"));
+    try {
+      const longPath = "/" + "segment/".repeat(20) + "tail";
+      await fs.writeFile(
+        path.join(pyDir, "edge_cases.py"),
+        [
+          "from unittest import mock",
+          "import unittest.mock",
+          "import pytest",
+          "",
+          '@mock.patch("my_app.services.send_email")',
+          "def test_send_email(mock_send):",
+          "    pass",
+          "",
+          '@unittest.mock.patch("app.db.connect")',
+          "@pytest.fixture",
+          "def db_fixture():",
+          "    return None",
+          "",
+          '@mock.patch("/leading/slash/mock")',
+          "@pytest.fixture(scope='function')",
+          "def slash_mock_fixture():",
+          "    return None",
+          "",
+          '@cache.get("user_profile_v1")',
+          "def get_profile():",
+          "    return {}",
+          "",
+          '@responses.get("https://api.example.com/v1/users")',
+          "def test_users_stub():",
+          "    pass",
+          "",
+          '@app.GET("/uppercase-method")',
+          "def uppercase_non_route():",
+          "    pass",
+          "",
+          '@app.get("/api/\\',
+          'items")',
+          "def continued_literal():",
+          "    return []",
+          "",
+          "@my_table[",
+          '    """',
+          "@app.get('/spoofed')",
+          '    """',
+          "]",
+          "def subscript_decorated():",
+          "    return 1",
+          "",
+          '@app.get(summary=f"Items for {user["a)b"]}", path="/pep701-items")',
+          "def pep701_route():",
+          "    return []",
+          "",
+          `@app.get("${longPath}")`,
+          "def long_route():",
+          "    return []",
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      const content = await fs.readFile(path.join(pyDir, "edge_cases.py"), "utf8");
+      const syms = extractSymbols("edge_cases.py", content);
+      const byName = new Map(syms.map((s) => [s.name, s]));
+
+      // P1 #1: non-route decorators ignored & stacked @pytest.fixture preserved
+      assert.equal(byName.get("test_send_email")?.detail, undefined);
+      assert.equal(byName.get("db_fixture")?.detail, "(@pytest.fixture)");
+      assert.equal(byName.get("slash_mock_fixture")?.detail, "(@pytest.fixture)");
+      assert.equal(byName.get("get_profile")?.detail, undefined);
+      assert.equal(byName.get("test_users_stub")?.detail, undefined);
+      assert.equal(byName.get("uppercase_non_route")?.detail, undefined);
+
+      // P1 #2: backslash-newline continuation rejected (no raw newline in detail)
+      assert.equal(byName.get("continued_literal")?.detail, undefined);
+
+      // P2 #1: PEP 614 subscript decorator containing triple-quoted spoofed route
+      assert.equal(byName.get("subscript_decorated")?.detail, undefined);
+
+      // P2 #2: PEP 701 same-quote f-string before path= + long route display cap
+      assert.equal(byName.get("pep701_route")?.detail, "(route GET /pep701-items)");
+      const longDetail = byName.get("long_route")?.detail;
+      assert.ok(longDetail && longDetail.startsWith("(route GET /segment/"));
+      assert.ok(longDetail.endsWith("...)"));
+      assert.ok(longDetail.length <= 120);
+
+      // Ensure every formatted outline line stays strictly single-line
+      const outRes = await runReadSlices({ cwd: pyDir, outlines: ["edge_cases.py"] });
+      assert.equal(outRes.isError, false);
+      assert.doesNotMatch(outRes.text, /route PATCH/);
+      assert.doesNotMatch(outRes.text, /spoofed/);
+      assert.match(outRes.text, /\[function\] db_fixture \(@pytest\.fixture\)/);
+      assert.match(outRes.text, /\[function\] pep701_route \(route GET \/pep701-items\)/);
+    } finally {
+      await fs.rm(pyDir, { recursive: true, force: true });
+    }
+  });
 });
