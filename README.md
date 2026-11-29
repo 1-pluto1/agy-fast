@@ -188,7 +188,28 @@ Across **10 days of sanitized real coding transcripts** (**14 baseline main sess
 
 - **Logical action normalization:** One `batch_search` with 5 queries counts as 5 actions, one `apply_edits` touching 6 hunks + `verify` counts as 7 actions, and one built-in `read_file`/`edit_file`/`run_command` counts as 1 action—ensuring apples-to-apples comparison per unit of work rather than raw tool-call counts.
 - **Quota weighting sensitivity:** Standard weighting (`1.0×` uncached input, `0.1×` cache read, `5.0×` output) yields **-31.5%** on main sessions (**-36.5%** on `≥150k` sessions). Results hold under conservative cache discounts (`1 : 0.25 : 4` → **-25.8%**) and high-output weighting (`1 : 0.1 : 8` → **-29.4%**).
-- **Fixed prompt overhead:** `rules/AGENTS.md` + `SessionStart` snapshot add **~1.7k tokens** once per session (cached from turn 2 onward, `~170` eq tokens/turn). Avoiding a single redundant turn (`~44k` eq tokens) or blind full-file read pays back this overhead **>20×**.
+- **Fixed prompt overhead:** `rules/AGENTS.md` (`~6.3 KB`) + 5 eager MCP schemas (`~5.2 KB`) + `SessionStart` snapshot (`≤1.5 KB`) add **~3k tokens** once per session (cached from turn 2 onward, `~300` eq tokens/turn). Avoiding a single redundant turn (`~44k` eq tokens) or blind full-file read pays back this overhead **>10×**.
+
+</details>
+
+<details>
+<summary>Prompt Cache prefix alignment audit (628 sessions / 27,423 continuous turns, incl. parallel image + text)</summary>
+
+Measured across **628 sanitized local sessions** (**27,423 continuous turns** with same model, non-compacted, `gap ≤ 60 s`, prior context `≥ 10k`; **Prefix Align** = `sum(cache_read_tokens) / sum(prev_total_ctx)`):
+
+| Scenario (`gap ≤ 60 s`, non-compacted) | Turns (`n`) | **Prefix Align** | Cache Hit | `≥95%` Aligned | Partial Break (`<90%`) | Zero-Cache Miss | Resp. P50 / P90 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **With `agy-fast` · All continuous** | 7,247 | **99.1%** | 96.8% | 95.7% | **0.4%** | **0.5%** | 14.0s / 65.0s |
+| **Without `agy-fast` · All continuous** | 20,176 | **97.9%** | 95.2% | 73.8% | **5.1%** | **1.1%** | 10.0s / 34.0s |
+| With `agy-fast` · Pure text | 6,227 | **99.1%** | 96.8% | 98.4% | 0.4% | 0.6% | 14.0s / 64.0s |
+| Without `agy-fast` · Pure text | 14,739 | **98.2%** | 95.3% | 82.8% | 6.5% | 0.9% | 9.0s / 30.0s |
+| **With `agy-fast` · Parallel image + text** | **74** | **100.0%** | 91.1% | **100.0%** | **0.0%** | **0.0%** | 17.0s / 125.0s |
+| **Without `agy-fast` · Parallel image + text** | **190** | **97.6%** | 93.9% | 96.3% | 0.5% | 2.1% | 23.0s / 64.0s |
+| With `agy-fast` · Post-image (`<150k` / `≥150k`) | 258 / 528 | **99.4% / 99.5%** | 92.3% / 98.3% | 91.9% / 99.6% | 1.6% / 0.0% | 0.0% / 0.4% | 19.0s / 20.0s *(P50)* |
+| Without `agy-fast` · Post-image (`<150k` / `≥150k`) | 2,083 / 2,953 | **97.3% / 97.2%** | 92.1% / 95.7% | 93.6% / 97.0% | 2.0% / 0.8% | 1.5% / 1.8% | 12.0s / 15.0s *(P50)* |
+
+- **No MCP-induced misalignment:** Static `tools/list` ordering + once-only `SessionStart` injection after `USER_INPUT` keep intra-session prefix alignment at **99.1%–100.0%**, even when `read_file(image)` runs in parallel with text tools.
+- **Why Rule 3 still tiers images at `150k`:** Parallel image + text turns raise tail latency (`P50 19–26 s`, `P90 74–125 s`), which increases downstream `>60 s` TTL misses (`6.0%` zero-cache across all `≥150k` post-image turns vs. `3.2%` pure text) and risks multi-turn cache collapse on bulk `>180k` media sessions. In `<150k` sessions, avoid pairing `read_file(image)` with slow `run_checks` in the same turn and run `/compact` before transitioning into long coding. See [`docs/ANALYSIS_REPORT.md`](docs/ANALYSIS_REPORT.md) for the full `T+1` & `<150k / ≥150k` breakdown.
 
 </details>
 
