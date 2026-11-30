@@ -333,6 +333,7 @@ describe("apply_edits", () => {
       verify: `${JSON.stringify(process.execPath)} -e "console.log('12 tests passed')"`,
     });
     assert.equal(passRes.isError, false);
+    assert.doesNotMatch(passRes.text.split("\n")[0] ?? "", /\[VERIFY /);
     assert.match(passRes.text, /Verify \[PASS/);
     assert.match(passRes.text, /12 tests passed/);
 
@@ -344,9 +345,35 @@ describe("apply_edits", () => {
       verify: `${JSON.stringify(process.execPath)} -e "console.error('TypeError: bad value'); process.exit(1)"`,
     });
     assert.equal(failRes.isError, false);
+    assert.match(
+      failRes.text.split("\n")[0] ?? "",
+      /\[VERIFY FAIL \(exit 1\) — fix before proceeding\]/,
+    );
     assert.match(failRes.text, /Verify \[FAIL \(exit 1\)/);
     assert.match(failRes.text, /TypeError: bad value/);
     assert.equal(await fs.readFile(f, "utf8"), "const x = 3;\n");
+
+    // Large multibyte failing verify under tight 8800 B budget must keep the full
+    // line-1 verify badge intact and stay strictly within 8800 UTF-8 bytes.
+    const bigFailRes = await runApplyEdits({
+      cwd: tmpDir,
+      edits: [
+        { path: "check.js", hunks: [{ target: "x = 3", replacement: "x = 4" }] },
+      ],
+      verify: `${JSON.stringify(process.execPath)} -e "for (let i = 0; i < 400; i++) console.error('错误诊断行_' + i + '_' + '汉'.repeat(20)); process.exit(1)"`,
+      maxVerifyChars: 7500,
+    });
+    assert.equal(bigFailRes.isError, false);
+    assert.match(
+      bigFailRes.text.split("\n")[0] ?? "",
+      /^Applied edits to 1 file\(s\): \[VERIFY FAIL \(exit 1\) — fix before proceeding\]$/,
+    );
+    assert.ok(
+      Buffer.byteLength(bigFailRes.text, "utf8") <= 8800,
+      `Expected <= 8800 bytes, got ${Buffer.byteLength(bigFailRes.text, "utf8")}`,
+    );
+    assert.match(bigFailRes.text, /Verify \[FAIL \(exit 1\)/);
+    assert.equal(await fs.readFile(f, "utf8"), "const x = 4;\n");
   });
 
   it("refuses overwriting existing file with create unless overwrite is true", async () => {

@@ -2346,7 +2346,14 @@ export async function runApplyEdits(
       error: res.error,
     });
 
-    const minApplied = `${header} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
+    // Surface verify failures on the very first line so models skimming the
+    // header never miss a broken post-edit check.
+    const verifyScopedHeader =
+      status === "PASS"
+        ? header
+        : `${header} [VERIFY ${status} — fix before proceeding]`;
+    const verifyAppliedFull = `${verifyScopedHeader}\n${summaryLines.join("\n")}`;
+    const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
     const reservedForApplied =
       status === "PASS"
         ? Math.min(
@@ -2354,7 +2361,7 @@ export async function runApplyEdits(
             DEFAULT_INLINE_MAX_BYTES - 512,
           )
         : Math.min(
-            Buffer.byteLength(appliedFull, "utf8"),
+            Buffer.byteLength(verifyAppliedFull, "utf8"),
             Buffer.byteLength(minApplied, "utf8"),
           );
     const maxVerifyBodyBytes = Math.max(
@@ -2399,7 +2406,7 @@ export async function runApplyEdits(
       const remainingAppliedBytes =
         totalByteLimit - Buffer.byteLength(verifySection, "utf8");
       const appliedSection = compactSummaryLinesToBytes(
-        header,
+        verifyScopedHeader,
         summaryLines,
         noOpCount,
         Math.max(64, remainingAppliedBytes),
