@@ -1557,7 +1557,7 @@ describe("read_slices", () => {
       // Only the file BOM is removed: a leading U+FEFF in the content itself survives.
       await fs.writeFile(
         path.join(dir, "feff.txt"),
-        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("﻿keep\r\n", "utf16le")]),
+        Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\uFEFFkeep\r\n", "utf16le")]),
       );
       // BOM-only file, odd payload length, lone surrogate, and BOM-prefixed binary (decoded NUL).
       await fs.writeFile(path.join(dir, "bom-only.txt"), Buffer.from([0xff, 0xfe]));
@@ -1568,7 +1568,7 @@ describe("read_slices", () => {
         cwd: dir,
         lineRanges: ["feff.txt:1-1", "bom-only.txt:1-1", "odd.txt:1-1", "lone.txt:1-1", "bin.dat:1-1"],
       });
-      assert.match(edge.text, /1: ﻿keep/);
+      assert.match(edge.text, /1: \uFEFFkeep/);
       assert.match(edge.text, /## Slice: bom-only\.txt \(1 lines\)/);
       assert.match(edge.text, /odd\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
       assert.match(edge.text, /lone\.txt\nERROR: Malformed UTF-16 file cannot be read as text: .*\[UTF-16 LE\]/);
