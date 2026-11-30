@@ -42,6 +42,10 @@ describe("updater optional files", () => {
   it("includes README.zh-TW.md in the optional updater file set", () => {
     assert.ok(UPDATER_OPTIONAL_FILES.includes("README.zh-TW.md"));
   });
+
+  it("includes README.ja.md in the optional updater file set", () => {
+    assert.ok(UPDATER_OPTIONAL_FILES.includes("README.ja.md"));
+  });
 });
 
 function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {

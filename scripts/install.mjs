@@ -49,6 +49,7 @@ const OPTIONAL_DOC_FILES = [
   "README.md",
   "README.zh-CN.md",
   "README.zh-TW.md",
+  "README.ja.md",
   "CHANGELOG.md",
   "docs/ANALYSIS_REPORT.md",
   "docs/ANALYSIS_REPORT.zh-CN.md",

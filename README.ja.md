@@ -20,7 +20,7 @@
 [![Glama MCP Server](https://glama.ai/mcp/servers/INK-Q/agy-fast/badges/score.svg)](https://glama.ai/mcp/servers/INK-Q/agy-fast)
 [![HOL Guard Verified](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dink-q%252Fagy-fast%26metric%3Dscore&style=flat-square&labelColor=0F172A)](https://hol.org/registry/plugins/ink-q%2Fagy-fast?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=ink-q%2Fagy-fast&ref=plugin-author-5dc88d78)
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語 · [クイックスタート](#クイックスタート) · [ベンチマーク](#実環境ベンチマーク) · [MCPツール](#5つのmcpツール) · [分析レポート](docs/ANALYSIS_REPORT.md) · [更新履歴](CHANGELOG.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · 日本語 · [クイックスタート](#クイックスタート) · [ベンチマーク](#実環境ベンチマーク) · [MCPツール](#5つのmcpツール) · [分析レポート](docs/ANALYSIS_REPORT.md) · [安全性レビュー分析](docs/SAFETY_MONITOR_ANALYSIS.md) · [更新履歴](CHANGELOG.md)
 
 </div>
 
@@ -373,7 +373,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 
 ### `agy-fast` はカスタムエージェントの4倍クォータ課金や、追加の安全性レビューのオーバーヘッドを引き起こしますか（そして、なぜ小さなタスクでは MCP ツールが使われなかったのですか）？
 - **カスタムエージェントの4倍乗数なし**：`agy-fast` は**カスタムエージェントをゼロ**（`agents 0`）で出荷します — あるのは5つの MCP ツール、チェックなしの `SessionStart` フック、ルーティングルールだけです。
-- **逐次安全性レビューを `1/N` に削減**：Antigravity `v2.35+` / `v2.36+` のバックグラウンド安全性モニタリングでは、組み込み `read_file` は許可リスト登録済み（チェック `0`）ですが、MCP 呼び出し、`edit_file`、`write_file`、シェルコマンドはそれぞれ逐次的な `sir_flash_lite` レビュー（`~1.1–1.5 s`）を引き起こします。N 件の編集／チェックを1回の `apply_edits` または `run_checks` 呼び出しにまとめることで、レイテンシと安全性レビューの回数（さらに Stage 3 へのエスカレーションリスク）の両方を `1/N` に削減します。
+- **逐次安全性レビューを `1/N` に削減（Desktop `v2.35–v2.36` / CLI `v1.5.x`）**：Antigravity は3層の安全性パイプライン（`agy_tool_safety` ローカル・マイクロ秒許可リスト → `sir_flash_lite` クラウドレビュー `~1.1–1.5 s` → フラグされた高リスクアクションに対する `severe_internal_risks_agy` ディープレビュー `~5–6 s`）を実行します。組み込み `read_file` はローカル許可リストにヒットします（クラウド呼び出し `0`）が、ファーストパーティの変更系ツール（`edit_file`、`write_file`、`webview_browser`、`invoke_subagent`）と MCP ツールはいずれも Tier 1 では `unsupported_tool` と報告され、Tier 2（`sir_flash_lite`）で完全に理解・レビューされます。N 件の編集／チェックを1回の `apply_edits` または `run_checks` 呼び出しにまとめることで、レイテンシ、クラウドレビューの回数、Tier 3 へのエスカレーション露出を `1/N` に削減します。サニタイズされた実証監査については [`docs/SAFETY_MONITOR_ANALYSIS.md`](docs/SAFETY_MONITOR_ANALYSIS.md) を参照してください。
 - **小さなタスクと複数ファイルのタスク**：小さな1–2ファイルのタスク（ツール呼び出し5–6回）では、ルールは意図的にチェックなしの `read_file` と単一のネイティブツールに留まり、効果は `SessionStart` スナップショットと並列読み取りから得られます。MCP のバッチ化は、複数ファイル、複数クエリ、複数ハンクのセッションで自動的に有効になります。
 
 ### フロントエンド＆UI 開発者向けの注意：`agy-fast` はメインエージェントがスクリーンショットやデザイン仕様を見ることを止めますか？
