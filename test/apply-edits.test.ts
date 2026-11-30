@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
+  detectWhitespaceMismatchHint,
   isGitInternalPath,
   isPathWithinDir,
   runApplyEdits,
@@ -2179,6 +2180,7 @@ describe("apply_edits", () => {
     assert.match(bulkRes.text, /Partial edit applied \(0\/49 file\(s\) written, 48 unchanged; 1 file\(s\) failed/);
     assert.match(bulkRes.text, /total 0 written, 48 unchanged\)/);
   });
+
   it("rejects hunk edits on non-UTF-8 files without corrupting bytes while allowing explicit create+overwrite", async () => {
     // CP1252 (0xe9 = 'é') + GBK (0xd6 0xd0 0xce 0xc4 = '中文') without NUL or UTF-16 BOM
     const legacyBytes = Buffer.from([
@@ -3034,5 +3036,479 @@ describe("apply_edits", () => {
       }
       await fs.rm(parentTmp, { recursive: true, force: true });
     }
+  });
+
+  it("diagnoses tab-vs-space, indent-width, and trailing-whitespace mismatches with visible tab markers only when tabs exist", async () => {
+    const goFile = path.join(tmpDir, "service.go");
+    await fs.writeFile(
+      goFile,
+      [
+        "package main",
+        "",
+        "func compute(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x * 2",
+        "\t}",
+        "\treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Tab-indented file vs space-indented target -> explicit tab hint + explicit legend & visible → markers
+    const tabVsSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "service.go",
+          hunks: [
+            {
+              target: "    if x > 0 {\n        return x * 2\n    }",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3\n\t}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(tabVsSpace.isError, true);
+    assert.match(
+      tabVsSpace.text,
+      /Whitespace mismatch at L4-L6: file uses tabs \(\\t\), target used spaces\./,
+    );
+    assert.match(
+      tabVsSpace.text,
+      /Closest match near line 4 \(lines \d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+    assert.match(tabVsSpace.text, /4: →if x > 0 \{/);
+    assert.match(tabVsSpace.text, /5: →→return x \* 2/);
+
+    // 1b. Bounded range Nearby lines snippet also uses the explicit legend
+    const nearbyTabLegend = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "service.go",
+          hunks: [
+            {
+              startLine: 3,
+              endLine: 7,
+              target: "    if x > 0 {",
+              replacement: "\tif x > 0 {",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(nearbyTabLegend.isError, true);
+    assert.match(
+      nearbyTabLegend.text,
+      /Nearby lines \(\d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+
+    // 2. Space-indented file vs tab-indented target, indent-width mismatch, and trailing-space mismatch
+    const pyFile = path.join(tmpDir, "calc.py");
+    await fs.writeFile(
+      pyFile,
+      [
+        "def run(val):",
+        "    if val:",
+        "        return val + 1   ",
+        "    return 0",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 2a. File uses spaces, target used tabs -> no → legend since file region has no leading tabs
+    const spaceVsTab = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "\tif val:\n\t\treturn val + 1",
+              replacement: "    if val:\n        return val + 2",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(spaceVsTab.isError, true);
+    assert.match(
+      spaceVsTab.text,
+      /Whitespace mismatch at L2-L3: file uses spaces, target used tabs \(\\t\); trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(spaceVsTab.text, /\(→ = \\t tab/);
+
+    // 2b. Indentation width mismatch (2 spaces vs 4 spaces) -> non-tab snippet unaffected
+    const indentWidth = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "  if val:\n    return val + 1   ",
+              replacement: "    if val:\n        return val + 2",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(indentWidth.isError, true);
+    assert.match(indentWidth.text, /Whitespace mismatch at L2-L3: indentation width mismatch\./);
+    assert.doesNotMatch(indentWidth.text, /\(→ = \\t tab/);
+
+    // 2c. Trailing horizontal whitespace mismatch only (file has trailing spaces on L3 before newline)
+    const trailingSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              startLine: 2,
+              endLine: 4,
+              target: "        return val + 1\n    return 0",
+              replacement: "        return val + 2\n    return 0",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(trailingSpace.isError, true);
+    assert.match(
+      trailingSpace.text,
+      /Whitespace mismatch at L3-L4: trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(trailingSpace.text, /\(→ = \\t tab/);
+
+    // 2d. Single-line target with extra trailing spaces not present in file
+    const targetTrailingSpace = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "calc.py",
+          hunks: [
+            {
+              target: "    return 0  ",
+              replacement: "    return 1",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(targetTrailingSpace.isError, true);
+    assert.match(
+      targetTrailingSpace.text,
+      /Whitespace mismatch at L4: trailing horizontal whitespace mismatch\./,
+    );
+    assert.doesNotMatch(targetTrailingSpace.text, /\(→ = \\t tab/);
+  });
+
+  it("emits targeted hint when retry target copies literal '→' tab display markers in tab-indented files", async () => {
+    const goFile = path.join(tmpDir, "arrow-retry.go");
+    await fs.writeFile(
+      goFile,
+      [
+        "package main",
+        "",
+        "func compute(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x * 2",
+        "\t}",
+        "\treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Single-line retry target copying literal '→' from snippet
+    const singleArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {",
+              replacement: "\tif x > 1 {",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(singleArrow.isError, true);
+    assert.match(
+      singleArrow.text,
+      /Whitespace mismatch at L4: target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+    assert.match(
+      singleArrow.text,
+      /Closest match near line 4 \(lines \d+-\d+\) \(→ = \\t tab; use real \\t in target, not →\):/,
+    );
+    assert.match(singleArrow.text, /4: →if x > 0 \{/);
+
+    // 2. Multi-line retry target copying literal '→' markers
+    const multiArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {\n→→return x * 2\n→}",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3\n\t}",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(multiArrow.isError, true);
+    assert.match(
+      multiArrow.text,
+      /Whitespace mismatch at L4-L6: target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+
+    // 3. Target with literal '→' AND a non-whitespace typo still warns about literal '→'
+    const arrowWithTypo = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "arrow-retry.go",
+          hunks: [
+            {
+              target: "→if x > 0 {\n→→return x * 999",
+              replacement: "\tif x > 0 {\n\t\treturn x * 3",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(arrowWithTypo.isError, true);
+    assert.match(
+      arrowWithTypo.text,
+      /Target contains literal '→' tab display markers; replace them with real '\\t' tab characters\./,
+    );
+    assert.match(arrowWithTypo.text, /Closest match near line 4/);
+
+    // 4. Real literal '→' bullets in a space-indented file are NOT misdiagnosed as tab markers
+    const mdFile = path.join(tmpDir, "notes.md");
+    await fs.writeFile(mdFile, "  → step one\n  → step two\n", "utf8");
+    const realArrow = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "notes.md",
+          hunks: [{ target: "    → step one", replacement: "  → step 1" }],
+        },
+      ],
+    });
+    assert.equal(realArrow.isError, true);
+    assert.match(realArrow.text, /Whitespace mismatch at L1: indentation width mismatch\./);
+    assert.doesNotMatch(realArrow.text, /tab display markers/);
+  });
+
+  it("reports (+N more) on repeated trimmed matches and classifies mixed tab/space indentation accurately", async () => {
+    const repeatedFile = path.join(tmpDir, "repeated.go");
+    await fs.writeFile(
+      repeatedFile,
+      [
+        "package main",
+        "func a() {",
+        "\tif true {",
+        "\t}",
+        "\tif false {",
+        "\t}",
+        "\tfor {",
+        "\t}",
+        "\tswitch {",
+        "\t}",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 1. Trivial single-line target matching multiple trimmed lines reports (+N more)
+    // Matches L4, L6, L8, L10 (\t}) plus L11 (}) -> 4 extra matches
+    const multiMatch = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "repeated.go",
+          hunks: [{ target: "  }", replacement: "\t}" }],
+        },
+      ],
+    });
+    assert.equal(multiMatch.isError, true);
+    assert.match(
+      multiMatch.text,
+      /Whitespace mismatch at L4 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
+    );
+
+    // 2. Cap extra matches cleanly when > 50 repeats exist
+    const manyLines = Array.from({ length: 65 }, () => "\t},");
+    const cappedHint = detectWhitespaceMismatchHint(manyLines, "  },");
+    assert.ok(cappedHint);
+    assert.match(
+      cappedHint,
+      /Whitespace mismatch at L1 \(\+50\+ more\): file uses tabs \(\\t\), target used spaces\./,
+    );
+
+    // 3. Mixed tab/space indentation: "\t\t" vs "  \t" must NOT be called "indentation width mismatch"
+    const mixedFile = path.join(tmpDir, "mixed.go");
+    await fs.writeFile(
+      mixedFile,
+      [
+        "package main",
+        "func mix(x int) int {",
+        "\tif x > 0 {",
+        "\t\treturn x + 1",
+        "\t}",
+        "  \treturn 0",
+        "}",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+
+    // 3a. File has "\t\t", target has "  \t" -> mixed tab/space indentation
+    const tabsVsMixed = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "  \treturn x + 1", replacement: "\t\treturn x + 2" }],
+        },
+      ],
+    });
+    assert.equal(tabsVsMixed.isError, true);
+    assert.match(tabsVsMixed.text, /Whitespace mismatch at L4: mixed tab\/space indentation\./);
+    assert.doesNotMatch(tabsVsMixed.text, /indentation width mismatch/);
+
+    // 3b. File has "  \t", target has "\t\t" -> mixed tab/space indentation
+    const mixedVsTabs = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "\t\treturn 0", replacement: "\treturn 0" }],
+        },
+      ],
+    });
+    assert.equal(mixedVsTabs.isError, true);
+    assert.match(mixedVsTabs.text, /Whitespace mismatch at L6: mixed tab\/space indentation\./);
+    assert.doesNotMatch(mixedVsTabs.text, /indentation width mismatch/);
+
+    // 3c. Pure tabs with different counts ("\t\t" vs "\t\t\t" and 2-line "\t" vs "\t\t") -> indentation width mismatch
+    const pureTabsWidth = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "mixed.go",
+          hunks: [{ target: "\t\t\treturn x + 1", replacement: "\t\treturn x + 2" }],
+        },
+      ],
+    });
+    assert.equal(pureTabsWidth.isError, true);
+    assert.match(pureTabsWidth.text, /Whitespace mismatch at L4: indentation width mismatch\./);
+
+    // 3d. File uses pure spaces, target uses mixed "  \t" -> mixed tab/space indentation
+    const spacesVsMixed = detectWhitespaceMismatchHint(["    return 1"], "  \treturn 1");
+    assert.equal(spacesVsMixed, " Whitespace mismatch at L1: mixed tab/space indentation.");
+
+    // 3e. File uses mixed "\t  ", target uses pure spaces -> mixed tab/space indentation
+    const mixedVsSpaces = detectWhitespaceMismatchHint(["\t  return 1"], "    return 1");
+    assert.equal(mixedVsSpaces, " Whitespace mismatch at L1: mixed tab/space indentation.");
+  });
+
+  it("bounds whitespace mismatch scan cost on huge repetitive files (100k lines x 500-line target)", async () => {
+    const hugeLines = Array.from({ length: 100_000 }, () => "\t},");
+    const target500 = Array.from({ length: 500 }, () => "  },").join("\n");
+
+    // 1. Direct unit check on 100k identical lines x 500-line target (skips full scan > 50k)
+    const t0 = performance.now();
+    const hugeHint = detectWhitespaceMismatchHint(hugeLines, target500);
+    const directHugeMs = performance.now() - t0;
+    assert.equal(hugeHint, null);
+    assert.ok(
+      directHugeMs < 100,
+      `Expected 100k-line direct scan to skip rapidly (<100ms), took ${directHugeMs.toFixed(1)}ms`,
+    );
+
+    // 2. Worst-case non-matching 50k identical lines x 500-line target (hits comparison cap)
+    const lines50k = hugeLines.slice(0, 50_000);
+    const almostMatching500 = [
+      ...Array.from({ length: 499 }, () => "  },"),
+      "  };",
+    ].join("\n");
+    const t1 = performance.now();
+    const cappedMissHint = detectWhitespaceMismatchHint(lines50k, almostMatching500);
+    const cappedMissMs = performance.now() - t1;
+    assert.equal(cappedMissHint, null);
+    assert.ok(
+      cappedMissMs < 100,
+      `Expected 50k worst-case non-matching scan to stay bounded (<100ms), took ${cappedMissMs.toFixed(1)}ms`,
+    );
+
+    // 3. End-to-end runApplyEdits on a 100k-line file x 500-line target completes rapidly
+    const hugeFile = path.join(tmpDir, "huge-repetitive.json");
+    await fs.writeFile(hugeFile, hugeLines.join("\n") + "\n", "utf8");
+
+    const t2 = performance.now();
+    const res = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-repetitive.json",
+          hunks: [{ target: target500, replacement: "\t}," }],
+        },
+      ],
+    });
+    const e2eMs = performance.now() - t2;
+    assert.equal(res.isError, true);
+    assert.match(res.text, /target text not found/);
+    assert.ok(
+      e2eMs < 150,
+      `Expected end-to-end 100k-line apply_edits failure to complete rapidly (<150ms), took ${e2eMs.toFixed(1)}ms`,
+    );
+
+    // 4. Narrow startLine/endLine on a 100k-line file still diagnoses whitespace mismatch
+    const narrowRes = await runApplyEdits({
+      cwd: tmpDir,
+      dryRun: true,
+      edits: [
+        {
+          path: "huge-repetitive.json",
+          hunks: [
+            {
+              startLine: 75_000,
+              endLine: 75_005,
+              target: "  },\n  },",
+              replacement: "\t},\n\t},",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(narrowRes.isError, true);
+    assert.match(
+      narrowRes.text,
+      /Whitespace mismatch at L75000-L75001 \(\+4 more\): file uses tabs \(\\t\), target used spaces\./,
+    );
   });
 });
