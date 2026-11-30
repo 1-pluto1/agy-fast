@@ -2888,4 +2888,44 @@ describe("benchmark analyzer & CLI", () => {
       await fs.rm(fakeGemini, { recursive: true, force: true });
     }
   });
+
+  it("aligns effectiveTps numerator with timed turns while preserving totalOutputTokens", () => {
+    const steps: TranscriptStep[] = [
+      // Turn 1: timed tool turn (100 tok, 10s LLM + 1s exec = 11s)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:00:00Z", output_tokens: 100, tool_calls: [{ id: "t1", name: "read_file", args: { Path: "a.ts" } }] },
+      { type: "GENERIC", tool_call_id: "t1", created_at: "2026-11-29T10:00:10Z", content: "ok" },
+      // Turn 2: sub-second timed tool turn (50 tok, 0s delta -> still counts as timed)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:00:11Z", output_tokens: 50, tool_calls: [{ id: "t2", name: "read_file", args: { Path: "b.ts" } }] },
+      { type: "GENERIC", tool_call_id: "t2", created_at: "2026-11-29T10:00:11Z", content: "ok" },
+      // Turn 3: blocking tool turn (300 tok, untimed -> excluded from effectiveTps)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:00:11Z", output_tokens: 300, tool_calls: [{ id: "t3", name: "ask_question", args: {} }] },
+      { type: "GENERIC", tool_call_id: "t3", created_at: "2026-11-29T10:03:00Z", content: "yes" },
+      // Turn 4: orphaned tool call with no GENERIC result (400 tok, untimed -> excluded)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:03:01Z", output_tokens: 400, tool_calls: [{ id: "t4", name: "read_file", args: { Path: "c.ts" } }] },
+      // Turn 5: >600s clock-jump decode span (500 tok, untimed -> excluded)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:03:05Z", output_tokens: 500, tool_calls: [{ id: "t5", name: "read_file", args: { Path: "d.ts" } }] },
+      { type: "GENERIC", tool_call_id: "t5", created_at: "2026-11-29T10:20:00Z", content: "ok" },
+      { type: "USER_INPUT", created_at: "2026-11-29T10:20:05Z", content: "continue" },
+      // Turn 6: non-terminal pure text directly followed by Turn 7 (200 tok, 4s -> timed)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:20:10Z", output_tokens: 200, tool_calls: [] },
+      // Turn 7: final pure-text ending turn before EOF (2000 tok, untimed -> excluded)
+      { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:20:14Z", output_tokens: 2000, tool_calls: [] },
+    ];
+
+    const m = analyzeTranscriptSessions([steps]);
+    assert.equal(m.totalOutputTokens, 3550);
+    assert.equal(m.activeTimeSec, 15);
+    assert.equal(m.effectiveTps, Number((350 / 15).toFixed(2)));
+
+    // Pure text-only Q&A session remains 0 activeTimeSec / 0 effectiveTps
+    const qaOnly = analyzeTranscriptSessions([
+      [
+        { type: "USER_INPUT", created_at: "2026-11-29T10:00:00Z", content: "hi" },
+        { type: "PLANNER_RESPONSE", created_at: "2026-11-29T10:00:05Z", output_tokens: 1200, tool_calls: [] },
+      ],
+    ]);
+    assert.equal(qaOnly.totalOutputTokens, 1200);
+    assert.equal(qaOnly.activeTimeSec, 0);
+    assert.equal(qaOnly.effectiveTps, 0);
+  });
 });
