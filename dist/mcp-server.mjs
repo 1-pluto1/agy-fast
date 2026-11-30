@@ -3295,7 +3295,40 @@ async function findMissingAncestorDirs(dir) {
   }
   return missing;
 }
+var pendingEditCommit = Promise.resolve();
 async function commitPlannedWrites(plans) {
+  const previous = pendingEditCommit;
+  let release;
+  pendingEditCommit = new Promise((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    for (const plan of plans) {
+      if (plan.isNoOp) continue;
+      const target = plan.writeTargetPath;
+      const current = await fs3.lstat(target).catch((err) => {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      });
+      let matches = false;
+      if (plan.originalSymlinkTarget !== null && plan.originalSymlinkTarget !== void 0) {
+        matches = current?.isSymbolicLink() === true && await fs3.readlink(target) === plan.originalSymlinkTarget;
+      } else if (!plan.existed) {
+        matches = current === null;
+      } else if (current?.isFile() && plan.originalBuffer !== null) {
+        matches = current.size === plan.originalBuffer.length && (await fs3.readFile(target)).equals(plan.originalBuffer);
+      }
+      if (!matches) {
+        throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
+      }
+    }
+    await writePlannedFiles(plans);
+  } finally {
+    release();
+  }
+}
+async function writePlannedFiles(plans) {
   const written = [];
   const createdDirs = [];
   const createdDirSet = /* @__PURE__ */ new Set();
@@ -3337,6 +3370,7 @@ async function commitPlannedWrites(plans) {
           await fs3.unlink(tmpPath);
         } catch {
         }
+        if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           try {
@@ -3355,6 +3389,7 @@ async function commitPlannedWrites(plans) {
       }
     }
   } catch (err) {
+    const rollbackFailures = [];
     for (let i = written.length - 1; i >= 0; i--) {
       const item = written[i];
       const target = item.writeTargetPath;
@@ -3369,18 +3404,32 @@ async function commitPlannedWrites(plans) {
             await fs3.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs3.unlink(target);
+          await fs3.unlink(target).catch((unlinkErr) => {
+            if (unlinkErr.code !== "ENOENT") throw unlinkErr;
+          });
         }
-      } catch {
+      } catch (rollbackErr) {
+        rollbackFailures.push(`${item.relPath}: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`);
       }
     }
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
         await fs3.rmdir(createdDirs[i]);
-      } catch {
+      } catch (cleanupErr) {
+        if (cleanupErr.code !== "ENOENT") {
+          rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+        }
       }
     }
-    throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (rollbackFailures.length > 0) {
+      throw new Error(formatErrorBulletsWithinBytes(
+        "Write failed (rollback incomplete; inspect affected files before retrying):",
+        [`Original write error: ${message}`, ...rollbackFailures],
+        DEFAULT_INLINE_MAX_BYTES
+      ));
+    }
+    throw new Error(`Write failed (changes rolled back): ${message}`);
   }
 }
 function corruptedEditsError(items) {
@@ -4396,7 +4445,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       await commitPlannedWrites(plans);
     } catch (err) {
       return {
-        text: `Write failed (changes rolled back): ${err instanceof Error ? err.message : String(err)}`,
+        text: truncateWithByteNotice(err instanceof Error ? err.message : String(err), DEFAULT_INLINE_MAX_BYTES),
         isError: true
       };
     }

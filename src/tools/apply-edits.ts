@@ -901,7 +901,48 @@ async function findMissingAncestorDirs(dir: string): Promise<string[]> {
   return missing;
 }
 
+// Serialize commits only within this Node/MCP process. Separate CLI processes
+// still validate snapshots but do not share this in-memory lock.
+let pendingEditCommit = Promise.resolve();
+
 async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
+  const previous = pendingEditCommit;
+  let release!: () => void;
+  pendingEditCommit = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+  try {
+    // Validate snapshots before writing any file. A queued edit may have been
+    // planned against content that an earlier request has since changed.
+    for (const plan of plans) {
+      if (plan.isNoOp) continue;
+      const target = plan.writeTargetPath;
+      const current = await fs.lstat(target).catch((err: NodeJS.ErrnoException) => {
+        if (err.code === "ENOENT") return null;
+        throw err;
+      });
+      let matches = false;
+      if (plan.originalSymlinkTarget !== null && plan.originalSymlinkTarget !== undefined) {
+        matches = current?.isSymbolicLink() === true &&
+          await fs.readlink(target) === plan.originalSymlinkTarget;
+      } else if (!plan.existed) {
+        matches = current === null;
+      } else if (current?.isFile() && plan.originalBuffer !== null) {
+        matches = current.size === plan.originalBuffer.length &&
+          (await fs.readFile(target)).equals(plan.originalBuffer);
+      }
+      if (!matches) {
+        throw new Error(`Edit conflict: ${plan.relPath} changed after planning; re-read and retry`);
+      }
+    }
+    await writePlannedFiles(plans);
+  } finally {
+    release();
+  }
+}
+
+async function writePlannedFiles(plans: PlannedWrite[]): Promise<void> {
   const written: PlannedWrite[] = [];
   const createdDirs: string[] = [];
   const createdDirSet = new Set<string>();
@@ -948,6 +989,9 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
         } catch {
           // ignore cleanup failure
         }
+        // An earlier plan may have created this target as a parent directory.
+        // Do not attempt a direct file write or unlink it as a file on rollback.
+        if (createdDirSet.has(target)) throw renameErr;
         written.push(plan);
         if (plan.originalSymlinkTarget) {
           // Replace dangling symlink itself instead of following it on fallback write
@@ -969,6 +1013,7 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
       }
     }
   } catch (err) {
+    const rollbackFailures: string[] = [];
     // Rollback all previously written files
     for (let i = written.length - 1; i >= 0; i--) {
       const item = written[i]!;
@@ -983,21 +1028,33 @@ async function commitPlannedWrites(plans: PlannedWrite[]): Promise<void> {
             await fs.chmod(target, item.originalMode);
           }
         } else if (!item.existed) {
-          await fs.unlink(target);
+          await fs.unlink(target).catch((unlinkErr: NodeJS.ErrnoException) => {
+            if (unlinkErr.code !== "ENOENT") throw unlinkErr;
+          });
         }
-      } catch {
-        // Best-effort rollback
+      } catch (rollbackErr) {
+        rollbackFailures.push(`${item.relPath}: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`);
       }
     }
     // Best-effort remove newly created parent directories deepest-first (rmdir never removes non-empty dirs)
     for (let i = createdDirs.length - 1; i >= 0; i--) {
       try {
         await fs.rmdir(createdDirs[i]!);
-      } catch {
-        // Ignore ENOENT / ENOTEMPTY / permission errors
+      } catch (cleanupErr) {
+        if ((cleanupErr as NodeJS.ErrnoException).code !== "ENOENT") {
+          rollbackFailures.push(`${createdDirs[i]}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+        }
       }
     }
-    throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    if (rollbackFailures.length > 0) {
+      throw new Error(formatErrorBulletsWithinBytes(
+        "Write failed (rollback incomplete; inspect affected files before retrying):",
+        [`Original write error: ${message}`, ...rollbackFailures],
+        DEFAULT_INLINE_MAX_BYTES,
+      ));
+    }
+    throw new Error(`Write failed (changes rolled back): ${message}`);
   }
 }
 
@@ -2254,7 +2311,7 @@ export async function runApplyEdits(
       await commitPlannedWrites(plans);
     } catch (err) {
       return {
-        text: `Write failed (changes rolled back): ${err instanceof Error ? err.message : String(err)}`,
+        text: truncateWithByteNotice(err instanceof Error ? err.message : String(err), DEFAULT_INLINE_MAX_BYTES),
         isError: true,
       };
     }
