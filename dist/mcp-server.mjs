@@ -4421,12 +4421,15 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       timedOut: res.timedOut,
       error: res.error
     });
-    const minApplied = `${header} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
+    const verifyScopedHeader = status === "PASS" ? header : `${header} [VERIFY ${status} \u2014 fix before proceeding]`;
+    const verifyAppliedFull = `${verifyScopedHeader}
+${summaryLines.join("\n")}`;
+    const minApplied = `${verifyScopedHeader} (${formatAppliedSummaryCompact(summaryLines.length, noOpCount, false)}; list omitted to preserve verify diagnostics)`;
     const reservedForApplied = status === "PASS" ? Math.min(
       Buffer.byteLength(appliedFull, "utf8"),
       DEFAULT_INLINE_MAX_BYTES - 512
     ) : Math.min(
-      Buffer.byteLength(appliedFull, "utf8"),
+      Buffer.byteLength(verifyAppliedFull, "utf8"),
       Buffer.byteLength(minApplied, "utf8")
     );
     const maxVerifyBodyBytes = Math.max(
@@ -4462,7 +4465,7 @@ Verify [${status} in ${res.durationMs}ms] \`${verifySpec.command}\`:
       const verifySection = `${verifyPrefix}${formatted}`;
       const remainingAppliedBytes = totalByteLimit - Buffer.byteLength(verifySection, "utf8");
       const appliedSection2 = compactSummaryLinesToBytes(
-        header,
+        verifyScopedHeader,
         summaryLines,
         noOpCount,
         Math.max(64, remainingAppliedBytes)
