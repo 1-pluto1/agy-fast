@@ -2695,6 +2695,64 @@ describe("apply_edits", () => {
       assert.match(invertedRes.text, /Invalid line range: startLine \(50\) > endLine \(40\)/);
       assert.equal(await fs.readFile(shortFile, "utf8"), "const s1 = 1;\nconst s2 = 2;\nconst s3 = 3;\n");
 
+      // 6b. Overlapping self-matches (e.g. "aa" in "aaa") must be rejected consistently across
+      // drift recovery, bounded direct matching, and unbounded direct matching (without emitting
+      // a contradictory retry hint), while replaceAll: true still applies deterministically.
+      const selfOverlapFile = path.join(driftDir, "self-overlap.txt");
+      await fs.writeFile(selfOverlapFile, "// hdr\n// sub\naaa\n", "utf8");
+
+      const driftOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ startLine: 1, endLine: 2, target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(driftOverlapRes.isError, true);
+      assert.match(driftOverlapRes.text, /include more surrounding text to disambiguate overlapping matches/i);
+      assert.doesNotMatch(driftOverlapRes.text, /use startLine: 3, endLine: 3/);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const boundedOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ startLine: 3, endLine: 3, target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(boundedOverlapRes.isError, true);
+      assert.match(boundedOverlapRes.text, /overlapping matches/i);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const unboundedOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ target: "aa", replacement: "bb" }],
+          },
+        ],
+      });
+      assert.equal(unboundedOverlapRes.isError, true);
+      assert.match(unboundedOverlapRes.text, /overlapping matches/i);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\naaa\n");
+
+      const replaceAllOverlapRes = await runApplyEdits({
+        cwd: driftDir,
+        edits: [
+          {
+            path: "self-overlap.txt",
+            hunks: [{ target: "aa", replacement: "bb", replaceAll: true }],
+          },
+        ],
+      });
+      assert.equal(replaceAllOverlapRes.isError, false, replaceAllOverlapRes.text);
+      assert.equal(await fs.readFile(selfOverlapFile, "utf8"), "// hdr\n// sub\nbba\n");
+
       // 7. Omitted endLine with startLine > totalLines recovers cleanly with non-inverted L30+ label
       const openEndedRes = await runApplyEdits({
         cwd: driftDir,
