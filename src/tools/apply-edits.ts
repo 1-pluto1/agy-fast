@@ -367,6 +367,17 @@ function findClosestRegionSnippet(
   return `\n  Closest match near line ${bestStart + 1} (lines ${from}-${to}):\n${snippet.join("\n")}`;
 }
 
+function hasOverlappingMatch(
+  content: string,
+  target: string,
+  offset: number,
+  limitEnd: number,
+): boolean {
+  if (target.length <= 1) return false;
+  const next = content.indexOf(target, offset + 1);
+  return next !== -1 && next + target.length <= limitEnd;
+}
+
 function planHunksForContent(
   normalizedContent: string,
   hunks: EditHunk[],
@@ -456,10 +467,18 @@ function planHunksForContent(
           gPos = found + Math.max(1, normTarget.length);
         }
         if (globalOffsets.length > 0) {
+          const hasSingleUnambiguousGlobalMatch =
+            globalOffsets.length === 1 &&
+            !hasOverlappingMatch(
+              normalizedContent,
+              normTarget,
+              globalOffsets[0]!,
+              normalizedContent.length,
+            );
           // Auto-recover when the target has a single globally unique exact match within a
           // tight line-drift margin (and replaceAll is not requested), eliminating wasted
           // retry turns caused by minor line shifts from earlier edits.
-          if (!hunk.replaceAll && globalOffsets.length === 1) {
+          if (!hunk.replaceAll && hasSingleUnambiguousGlobalMatch) {
             const uniqueOffset = globalOffsets[0]!;
             const matchStartLine = offsetToLine(lineStarts, uniqueOffset);
             const matchEndOffset =
@@ -503,13 +522,16 @@ function planHunksForContent(
             .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length))
             .join(", ");
           let action = "choose bounds covering the intended matches.";
-          if (globalOffsets.length === 1 && !hunk.replaceAll) {
+          if (hasSingleUnambiguousGlobalMatch && !hunk.replaceAll) {
             const start = globalOffsets[0]!;
             const firstLine = offsetToLine(lineStarts, start);
             const lastLine = offsetToLine(lineStarts, start + normTarget.length - 1);
             action = `use startLine: ${firstLine}, endLine: ${lastLine} or omit both bounds.`;
           } else if (!hunk.replaceAll) {
-            action = "narrow the bounds to one match or include more surrounding text.";
+            action =
+              globalOffsets.length === 1
+                ? "include more surrounding text to disambiguate overlapping matches."
+                : "narrow the bounds to one match or include more surrounding text.";
           }
           hint = ` Exact match found outside range at ${hitLines} — check 'path', then ${action}`;
         } else {
@@ -546,14 +568,30 @@ function planHunksForContent(
       continue;
     }
 
-    if (foundOffsets.length > 1 && !hunk.replaceAll) {
+    if (
+      !hunk.replaceAll &&
+      (foundOffsets.length > 1 ||
+        (foundOffsets.length === 1 &&
+          hasOverlappingMatch(
+            normalizedContent,
+            normTarget,
+            foundOffsets[0]!,
+            windowEnd,
+          )))
+    ) {
       const lines = foundOffsets
         .slice(0, 10)
         .map((o) => formatMatchLineRange(lineStarts, o, normTarget.length, ""))
         .join(", ");
-      errors.push(
-        `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`,
-      );
+      if (foundOffsets.length === 1) {
+        errors.push(
+          `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`,
+        );
+      } else {
+        errors.push(
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`,
+        );
+      }
       continue;
     }
 
