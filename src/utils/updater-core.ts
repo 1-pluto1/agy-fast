@@ -108,6 +108,8 @@ export interface RemoteVersionInfo {
   ref: string;
   version: string | null;
   commitSha?: string;
+  /** Unpeeled annotated/signed tag object SHA (used only for pre-v0.3.4 state migration). */
+  tagObjectSha?: string;
   releaseUrl?: string;
   publishedAt?: string;
   source: "git-tags" | "git-main" | "github-api";
@@ -262,7 +264,7 @@ export function compareSemver(a: string, b: string): number {
 
 export function pickLatestSemverTag(
   lsRemoteOutput: string,
-): { tag: string; version: string; commitSha: string } | null {
+): { tag: string; version: string; commitSha: string; tagObjectSha?: string } | null {
   const candidates = new Map<
     string,
     { tag: string; version: string; directSha?: string; peeledSha?: string }
@@ -290,12 +292,18 @@ export function pickLatestSemverTag(
     }
     candidates.set(tag, existing);
   }
-  let best: { tag: string; version: string; commitSha: string } | null = null;
+  let best: { tag: string; version: string; commitSha: string; tagObjectSha?: string } | null = null;
   for (const cand of candidates.values()) {
     const commitSha = cand.peeledSha ?? cand.directSha;
     if (!commitSha) continue;
     if (!best || compareSemver(cand.version, best.version) > 0) {
-      best = { tag: cand.tag, version: cand.version, commitSha };
+      const tagObjectSha =
+        cand.peeledSha && cand.directSha && cand.directSha !== cand.peeledSha
+          ? cand.directSha
+          : undefined;
+      best = tagObjectSha
+        ? { tag: cand.tag, version: cand.version, commitSha, tagObjectSha }
+        : { tag: cand.tag, version: cand.version, commitSha };
     }
   }
   return best;
@@ -322,6 +330,7 @@ export function detectTagHijack(
   prevState: UpdateState,
   tag: string,
   observedCommitSha?: string,
+  observedTagObjectSha?: string,
 ): string | null {
   const normObserved = normalizeCommitSha(observedCommitSha);
   if (!normObserved) return null;
@@ -331,6 +340,17 @@ export function detectTagHijack(
   const normalizedVer = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
 
   const recordedFromMap = normalizeCommitSha(prevState.knownTagCommits?.[trimmedTag]);
+  if (recordedFromMap) {
+    if (recordedFromMap !== normObserved) {
+      return (
+        `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ` +
+        `${recordedFromMap.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). ` +
+        `Refusing update; inspect the repository before taking action.`
+      );
+    }
+    return null;
+  }
+
   const recordedFromApplied =
     prevState.latestRef === trimmedTag && prevState.lastAppliedVersion === normalizedVer
       ? normalizeCommitSha(prevState.lastAppliedCommit)
@@ -340,15 +360,23 @@ export function detectTagHijack(
       ? normalizeCommitSha(prevState.availableCommit)
       : undefined;
 
-  const previousSha = recordedFromMap ?? recordedFromApplied ?? recordedFromAvailable;
-  if (previousSha && previousSha !== normObserved) {
-    return (
-      `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ` +
-      `${previousSha.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). ` +
-      `Refusing update; inspect the repository before taking action.`
-    );
+  const legacySha = recordedFromApplied ?? recordedFromAvailable;
+  if (!legacySha || legacySha === normObserved) {
+    return null;
   }
-  return null;
+  // Pre-v0.3.4 updaters persisted unpeeled annotated tag object SHAs into legacy
+  // lastAppliedCommit/availableCommit fields before knownTagCommits existed.
+  // Because a Git tag object cryptographically binds to its target commit SHA,
+  // matching observedTagObjectSha safely migrates legacy state without weakening defense.
+  const normTagObj = normalizeCommitSha(observedTagObjectSha);
+  if (normTagObj && legacySha === normTagObj) {
+    return null;
+  }
+  return (
+    `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ` +
+    `${legacySha.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). ` +
+    `Refusing update; inspect the repository before taking action.`
+  );
 }
 
 function mergeKnownTagCommits(
@@ -1063,6 +1091,7 @@ export async function fetchLatestRemoteVersion(opts: {
           ref: latest.tag,
           version: latest.version,
           commitSha: latest.commitSha,
+          ...(latest.tagObjectSha ? { tagObjectSha: latest.tagObjectSha } : {}),
           releaseUrl: buildGithubReleaseUrl(safeRepoUrl, latest.tag, latest.commitSha),
           source: "git-tags",
         };
@@ -1512,7 +1541,12 @@ export async function runPluginUpdate(
       fetchFn: opts.fetchFn,
     });
     const prevState = await readUpdateState(env, pluginDir);
-    const remoteHijackError = detectTagHijack(prevState, remote.ref, remote.commitSha);
+    const remoteHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      remote.commitSha,
+      remote.tagObjectSha,
+    );
     if (remoteHijackError) {
       throw new Error(remoteHijackError);
     }
@@ -1650,10 +1684,36 @@ export async function runPluginUpdate(
     const gitEnv = withNonInteractiveGitEnv(env);
 
     const safeRepoUrl = validateRepoUrl(repoUrl);
+    // Force LF checkout regardless of host core.autocrlf (e.g. Git for Windows defaults
+    // to core.autocrlf=true), so SHA256SUMS.txt digests generated on Linux match staged bytes.
     const cloneArgs =
       remote.ref === "HEAD"
-        ? ["clone", "--depth", "1", "--", safeRepoUrl, stagingDir]
-        : ["clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
+        ? [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "clone",
+            "--depth",
+            "1",
+            "--",
+            safeRepoUrl,
+            stagingDir,
+          ]
+        : [
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            remote.ref,
+            "--",
+            safeRepoUrl,
+            stagingDir,
+          ];
     const cloneRes = await execBinaryAsync("git", cloneArgs, {
       cwd: paths.cacheDir,
       timeoutMs: Math.max(timeoutMs, 30_000),
@@ -1677,12 +1737,19 @@ export async function runPluginUpdate(
         ? normalizeCommitSha(headRevRes.stdout)
         : undefined;
     const expectedCommitSha = normalizeCommitSha(remote.commitSha);
-    if (expectedCommitSha && stagedCommitSha && stagedCommitSha !== expectedCommitSha) {
+    if (expectedCommitSha && stagedCommitSha !== expectedCommitSha) {
       throw new Error(
-        `Security check failed: cloned '${remote.ref}' resolved to commit ${stagedCommitSha.slice(0, 12)}, expected ${expectedCommitSha.slice(0, 12)} (possible tag hijack during fetch).`,
+        stagedCommitSha
+          ? `Security check failed: cloned '${remote.ref}' resolved to commit ${stagedCommitSha.slice(0, 12)}, expected ${expectedCommitSha.slice(0, 12)} (possible tag hijack during fetch).`
+          : `Security check failed: unable to verify cloned HEAD commit for '${remote.ref}' (expected ${expectedCommitSha.slice(0, 12)}).`,
       );
     }
-    const stagedHijackError = detectTagHijack(prevState, remote.ref, stagedCommitSha);
+    const stagedHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      stagedCommitSha,
+      remote.tagObjectSha,
+    );
     if (stagedHijackError) {
       throw new Error(stagedHijackError);
     }

@@ -391,7 +391,7 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 同時支援 **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0** 與 **Antigravity IDE**，相容 **macOS、Linux 與 Windows**。僅需 **Node.js >= 20** 且零執行階段依賴（可選安裝 `ripgrep`/`rg`，缺失時自動回退純 Node.js）。
 
 ### `agy-fast` 會向外部上傳程式碼或工作階段日誌嗎？
-不會。全部 5 個 MCP 工具、`SessionStart` 快照以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是每 4 小時檢查一次 GitHub 公開 Release 標籤以支援自動更新，可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
+不會。全部 5 個 MCP 工具、`SessionStart` 快照以及離線基準測試均 100% 在本機執行。唯一的可選外網動作是預設僅提醒（`notify`）的背景更新檢查，每 4 小時檢查一次 GitHub 公開 Release 標籤（除非手動執行 `update` 或顯式開啟 `config --auto-update auto`，絕不更動本機檔案），也可隨時透過 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全關閉。
 
 ### 如何驗證本機加速效果或徹底解除安裝？
 執行 `node dist/benchmark.mjs analyze --local --split-usage` 即可純離線統計本機日誌的前後比較。隨時可執行 `node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` 一鍵乾淨解除安裝。

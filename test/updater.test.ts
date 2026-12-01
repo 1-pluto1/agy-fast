@@ -57,11 +57,12 @@ function makeNoGitEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return { ...cleaned, PATH: "", ...extra };
 }
 
-function git(cwd: string, args: string[]): string {
+function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): string {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
+    ...(env ? { env } : {}),
   });
 }
 
@@ -1304,7 +1305,7 @@ rl.on("line", (line) => {
   });
 
   it("defends against release tag hijacking, peels annotated tag commit SHAs, and verifies SHA256SUMS.txt", async () => {
-    // 1. pickLatestSemverTag peels annotated ^{} tags to their true commit SHA
+    // 1. pickLatestSemverTag peels annotated ^{} tags to their true commit SHA and keeps tagObjectSha
     const peeled = pickLatestSemverTag(
       [
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa refs/tags/v0.2.0",
@@ -1315,6 +1316,15 @@ rl.on("line", (line) => {
       tag: "v0.2.0",
       version: "0.2.0",
       commitSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      tagObjectSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const lightweight = pickLatestSemverTag(
+      "cccccccccccccccccccccccccccccccccccccccc refs/tags/v0.2.1\n",
+    );
+    assert.deepEqual(lightweight, {
+      tag: "v0.2.1",
+      version: "0.2.1",
+      commitSha: "cccccccccccccccccccccccccccccccccccccccc",
     });
 
     // 2. buildGithubCompareUrl formats compare diff links cleanly
@@ -1327,12 +1337,43 @@ rl.on("line", (line) => {
       undefined,
     );
 
-    // 3. detectTagHijack unit checks
+    // 3. detectTagHijack unit checks (including pre-v0.3.4 unpeeled annotated tag migration)
     const shaA = "1111111111111111111111111111111111111111";
     const shaB = "2222222222222222222222222222222222222222";
+    const tagObjA = "3333333333333333333333333333333333333333";
+    const tagObjB = "4444444444444444444444444444444444444444";
     assert.equal(detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaA), null);
     assert.match(
-      detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaB) ?? "",
+      detectTagHijack({ knownTagCommits: { "v0.5.0": shaA } }, "v0.5.0", shaB, tagObjA) ?? "",
+      /possible tag hijack or force re-tag/i,
+    );
+    // Legacy v0.3.3 state (no knownTagCommits) containing unpeeled tag object SHA passes for the same tag
+    assert.equal(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaA,
+        tagObjA,
+      ),
+      null,
+    );
+    assert.equal(
+      detectTagHijack(
+        { availableRef: "v0.5.0", availableCommit: tagObjA },
+        "v0.5.0",
+        shaA,
+        tagObjA,
+      ),
+      null,
+    );
+    // Legacy v0.3.3 state still rejects a force re-tag pointing to a different tag object + commit
+    assert.match(
+      detectTagHijack(
+        { latestRef: "v0.5.0", lastAppliedVersion: "0.5.0", lastAppliedCommit: tagObjA },
+        "v0.5.0",
+        shaB,
+        tagObjB,
+      ) ?? "",
       /possible tag hijack or force re-tag/i,
     );
 
@@ -1450,23 +1491,77 @@ rl.on("line", (line) => {
     assert.match(requireMissing.message, /AGY_FAST_REQUIRE_CHECKSUMS=1/);
     assert.equal(await readInstalledVersion(targetPlugin), "0.2.0");
 
-    // Valid checksums pass end-to-end on a separate copy and set checksumVerified: true
-    const validTargetPlugin = path.join(rootTmp, "hijack-valid-home", ".gemini", "config", "plugins", "agy-fast");
+    // Valid checksums pass end-to-end even when host git config sets core.autocrlf=true (Windows default)
+    const crlfHome = path.join(rootTmp, "hijack-valid-home");
+    const validTargetPlugin = path.join(crlfHome, ".gemini", "config", "plugins", "agy-fast");
+    const crlfGitConfig = path.join(crlfHome, ".gitconfig");
     await copyRuntimeFixture(validTargetPlugin, "0.2.0", "installed-0.2.0");
+    await fs.writeFile(crlfGitConfig, "[safe]\n\tdirectory = *\n[core]\n\tautocrlf = true\n", "utf8");
+    const crlfEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: crlfHome,
+      USERPROFILE: crlfHome,
+      GIT_CONFIG_GLOBAL: crlfGitConfig,
+      AGY_FAST_CACHE_DIR: path.join(crlfHome, ".gemini", "cache", "agy-fast"),
+    };
+    // Confirm a plain git clone under crlfEnv really converts LF -> CRLF, proving our -c override is exercised
+    const controlClone = path.join(rootTmp, "crlf-control-clone");
+    git(rootTmp, ["clone", "--depth", "1", "--branch", "v0.5.0", "--", hijackRepoUrl, controlClone], crlfEnv);
+    const controlLicense = await fs.readFile(path.join(controlClone, "LICENSE"), "utf8");
+    assert.ok(controlLicense.includes("\r\n"), "control clone with core.autocrlf=true should check out CRLF");
+
+    // Also seed legacy pre-v0.3.4 availableCommit with unpeeled annotated tag object SHA to verify smooth migration
+    const legitTagObjSha = git(hijackWork, ["rev-parse", "refs/tags/v0.5.0"]).trim();
+    assert.notEqual(legitTagObjSha, legitCommit, "v0.5.0 fixture should be an annotated tag");
+    await writeUpdateState(
+      {
+        availableRef: "v0.5.0",
+        availableVersion: "0.5.0",
+        availableCommit: legitTagObjSha,
+      },
+      crlfEnv,
+      validTargetPlugin,
+    );
+
     const validUpd = await runPluginUpdate({
       pluginDir: validTargetPlugin,
-      env: {
-        ...hijackEnv,
-        HOME: path.join(rootTmp, "hijack-valid-home"),
-        USERPROFILE: path.join(rootTmp, "hijack-valid-home"),
-        AGY_FAST_CACHE_DIR: path.join(rootTmp, "hijack-valid-home", ".gemini", "cache", "agy-fast"),
-      },
+      env: crlfEnv,
       checksumsText: validSums,
     });
     assert.equal(validUpd.status, "updated");
     assert.equal(validUpd.checksumVerified, true);
     assert.match(validUpd.message, /SHA-256 verified/);
     assert.equal(await readInstalledVersion(validTargetPlugin), "0.5.0");
+    const migratedState = await readUpdateState(crlfEnv, validTargetPlugin);
+    assert.equal(migratedState.knownTagCommits?.["v0.5.0"], legitCommit);
+
+    // Also verify legacy v0.3.3 already-applied state (unpeeled tag object SHA in lastAppliedCommit) migrates cleanly
+    const legacyAppliedHome = path.join(rootTmp, "hijack-legacy-applied-home");
+    const legacyAppliedPlugin = path.join(legacyAppliedHome, ".gemini", "config", "plugins", "agy-fast");
+    await copyRuntimeFixture(legacyAppliedPlugin, "0.5.0", "installed-0.5.0");
+    const legacyAppliedEnv: NodeJS.ProcessEnv = {
+      ...hijackEnv,
+      HOME: legacyAppliedHome,
+      USERPROFILE: legacyAppliedHome,
+      AGY_FAST_CACHE_DIR: path.join(legacyAppliedHome, ".gemini", "cache", "agy-fast"),
+    };
+    await writeUpdateState(
+      {
+        latestRef: "v0.5.0",
+        lastAppliedVersion: "0.5.0",
+        lastAppliedCommit: legitTagObjSha,
+      },
+      legacyAppliedEnv,
+      legacyAppliedPlugin,
+    );
+    const legacyCheck = await runPluginUpdate({
+      pluginDir: legacyAppliedPlugin,
+      checkOnly: true,
+      env: legacyAppliedEnv,
+    });
+    assert.equal(legacyCheck.status, "up-to-date");
+    const legacyMigratedState = await readUpdateState(legacyAppliedEnv, legacyAppliedPlugin);
+    assert.equal(legacyMigratedState.knownTagCommits?.["v0.5.0"], legitCommit);
 
     // Now force-move v0.5.0 to a new malicious commit -> updater refuses BOTH normal & force updates
     await fs.writeFile(path.join(hijackWork, "rules", "AGENTS.md"), "# hijacked rules\n", "utf8");

@@ -465,7 +465,8 @@ function pickLatestSemverTag(lsRemoteOutput) {
     const commitSha = cand.peeledSha ?? cand.directSha;
     if (!commitSha) continue;
     if (!best || compareSemver(cand.version, best.version) > 0) {
-      best = { tag: cand.tag, version: cand.version, commitSha };
+      const tagObjectSha = cand.peeledSha && cand.directSha && cand.directSha !== cand.peeledSha ? cand.directSha : void 0;
+      best = tagObjectSha ? { tag: cand.tag, version: cand.version, commitSha, tagObjectSha } : { tag: cand.tag, version: cand.version, commitSha };
     }
   }
   return best;
@@ -485,7 +486,7 @@ function normalizeCommitSha(raw) {
   const trimmed = raw.trim().toLowerCase();
   return FULL_COMMIT_SHA_RE.test(trimmed) ? trimmed : void 0;
 }
-function detectTagHijack(prevState, tag, observedCommitSha) {
+function detectTagHijack(prevState, tag, observedCommitSha, observedTagObjectSha) {
   const normObserved = normalizeCommitSha(observedCommitSha);
   if (!normObserved) return null;
   const parsed = parseSemver(tag);
@@ -493,13 +494,23 @@ function detectTagHijack(prevState, tag, observedCommitSha) {
   const trimmedTag = tag.trim();
   const normalizedVer = `${parsed[0]}.${parsed[1]}.${parsed[2]}`;
   const recordedFromMap = normalizeCommitSha(prevState.knownTagCommits?.[trimmedTag]);
+  if (recordedFromMap) {
+    if (recordedFromMap !== normObserved) {
+      return `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ${recordedFromMap.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). Refusing update; inspect the repository before taking action.`;
+    }
+    return null;
+  }
   const recordedFromApplied = prevState.latestRef === trimmedTag && prevState.lastAppliedVersion === normalizedVer ? normalizeCommitSha(prevState.lastAppliedCommit) : void 0;
   const recordedFromAvailable = prevState.availableRef === trimmedTag ? normalizeCommitSha(prevState.availableCommit) : void 0;
-  const previousSha = recordedFromMap ?? recordedFromApplied ?? recordedFromAvailable;
-  if (previousSha && previousSha !== normObserved) {
-    return `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ${previousSha.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). Refusing update; inspect the repository before taking action.`;
+  const legacySha = recordedFromApplied ?? recordedFromAvailable;
+  if (!legacySha || legacySha === normObserved) {
+    return null;
   }
-  return null;
+  const normTagObj = normalizeCommitSha(observedTagObjectSha);
+  if (normTagObj && legacySha === normTagObj) {
+    return null;
+  }
+  return `Security check failed: release tag '${trimmedTag}' moved from previously observed commit ${legacySha.slice(0, 12)} to ${normObserved.slice(0, 12)} (possible tag hijack or force re-tag). Refusing update; inspect the repository before taking action.`;
 }
 function mergeKnownTagCommits(existing, tag, commitSha) {
   const normSha = normalizeCommitSha(commitSha);
@@ -980,6 +991,7 @@ async function fetchLatestRemoteVersion(opts) {
           ref: latest.tag,
           version: latest.version,
           commitSha: latest.commitSha,
+          ...latest.tagObjectSha ? { tagObjectSha: latest.tagObjectSha } : {},
           releaseUrl: buildGithubReleaseUrl(safeRepoUrl, latest.tag, latest.commitSha),
           source: "git-tags"
         };
@@ -1346,7 +1358,12 @@ async function runPluginUpdate(opts) {
       fetchFn: opts.fetchFn
     });
     const prevState = await readUpdateState(env, pluginDir);
-    const remoteHijackError = detectTagHijack(prevState, remote.ref, remote.commitSha);
+    const remoteHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      remote.commitSha,
+      remote.tagObjectSha
+    );
     if (remoteHijackError) {
       throw new Error(remoteHijackError);
     }
@@ -1441,7 +1458,31 @@ async function runPluginUpdate(opts) {
     await fs.mkdir(paths.cacheDir, { recursive: true });
     const gitEnv = withNonInteractiveGitEnv(env);
     const safeRepoUrl = validateRepoUrl(repoUrl);
-    const cloneArgs = remote.ref === "HEAD" ? ["clone", "--depth", "1", "--", safeRepoUrl, stagingDir] : ["clone", "--depth", "1", "--branch", remote.ref, "--", safeRepoUrl, stagingDir];
+    const cloneArgs = remote.ref === "HEAD" ? [
+      "-c",
+      "core.autocrlf=false",
+      "-c",
+      "core.eol=lf",
+      "clone",
+      "--depth",
+      "1",
+      "--",
+      safeRepoUrl,
+      stagingDir
+    ] : [
+      "-c",
+      "core.autocrlf=false",
+      "-c",
+      "core.eol=lf",
+      "clone",
+      "--depth",
+      "1",
+      "--branch",
+      remote.ref,
+      "--",
+      safeRepoUrl,
+      stagingDir
+    ];
     const cloneRes = await execBinaryAsync("git", cloneArgs, {
       cwd: paths.cacheDir,
       timeoutMs: Math.max(timeoutMs, 3e4),
@@ -1459,12 +1500,17 @@ async function runPluginUpdate(opts) {
     });
     const stagedCommitSha = !headRevRes.error && !headRevRes.timedOut && headRevRes.exitCode === 0 ? normalizeCommitSha(headRevRes.stdout) : void 0;
     const expectedCommitSha = normalizeCommitSha(remote.commitSha);
-    if (expectedCommitSha && stagedCommitSha && stagedCommitSha !== expectedCommitSha) {
+    if (expectedCommitSha && stagedCommitSha !== expectedCommitSha) {
       throw new Error(
-        `Security check failed: cloned '${remote.ref}' resolved to commit ${stagedCommitSha.slice(0, 12)}, expected ${expectedCommitSha.slice(0, 12)} (possible tag hijack during fetch).`
+        stagedCommitSha ? `Security check failed: cloned '${remote.ref}' resolved to commit ${stagedCommitSha.slice(0, 12)}, expected ${expectedCommitSha.slice(0, 12)} (possible tag hijack during fetch).` : `Security check failed: unable to verify cloned HEAD commit for '${remote.ref}' (expected ${expectedCommitSha.slice(0, 12)}).`
       );
     }
-    const stagedHijackError = detectTagHijack(prevState, remote.ref, stagedCommitSha);
+    const stagedHijackError = detectTagHijack(
+      prevState,
+      remote.ref,
+      stagedCommitSha,
+      remote.tagObjectSha
+    );
     if (stagedHijackError) {
       throw new Error(stagedHijackError);
     }

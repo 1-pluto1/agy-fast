@@ -393,13 +393,13 @@ Override Rule 3: Always allow direct image reads in the main session for UI/desi
 `agy-fast` は **Antigravity CLI（`agy`）**、**Antigravity Desktop 2.0**、**Antigravity IDE** に対応し、**macOS、Linux、Windows** で動作します。**Node.js >= 20** が必要で、ランタイム依存関係はゼロです（任意の `ripgrep`／`rg` には自動的に純粋な Node.js フォールバックがあります）。
 
 ### `agy-fast` はコードやトランスクリプトのデータを外部サーバーに送信しますか？
-いいえ。すべての MCP ツール、`SessionStart` スナップショットフック、トランスクリプト用ベンチマーク CLI は100%ローカルで動作します。任意のネットワークリクエストは、4時間に1回、公開されている GitHub リリースタグを確認するバックグラウンド更新チェッカーだけであり、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` で `notify` に切り替えたり、完全に無効化したりできます。
+いいえ。すべての MCP ツール、`SessionStart` スナップショットフック、トランスクリプト用ベンチマーク CLI は100%ローカルで動作します。任意のネットワークリクエストは、4時間に1回、公開されている GitHub リリースタグを確認する通知専用（`notify` デフォルト）のバックグラウンド更新チェッカーだけであり（手動で `update` を実行するか `config --auto-update auto` を有効にしない限りローカルファイルは書き換えません）、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` で完全に無効化できます。
 
 ### 速度向上を検証したり、`agy-fast` をクリーンにアンインストールしたりするには？
 `node dist/benchmark.mjs analyze --local --split-usage` を実行すると、自分のローカルトランスクリプトを完全にオフラインでベンチマークできます。`agy-fast` をいつでも削除するには、`node ~/.gemini/config/plugins/agy-fast/scripts/install.mjs uninstall` を実行してください。
 
 ### 長いターン（`>60s–120s`）がプロキシの背後で `unexpected EOF` / `broken pipe` / `stream interrupted` になるのはなぜ？
-長い思考や複数ファイルのコーディングターンでは、単一の SSE ストリームが1–5分間開いたままになります。自動切り替えのプロキシグループ（`url-test` / `fallback`）、UDP/QUIC のアイドルドロップ、短いプロキシ読み取りタイムアウトは、それらのストリームを途中でき頻繁に切断します（`benchmark.mjs` はこれらを `Network/SSE disconnect errors` として表面化させます）。`agy-fast` はサードパーティのプロキシ設定を読んだり変更したりすることは決してありません。その代わりに、Antigravity の API ドメインを**静的で低損失の TCP ノード**（`url-test` ではない）に固定し、プロキシクライアントで TCP KeepAlive を有効にしてください：
+長い思考や複数ファイルのコーディングターンでは、単一の SSE ストリームが1–5分間開いたままになります。自動切り替えのプロキシグループ（`url-test` / `fallback`）、UDP/QUIC のアイドルドロップ、短いプロキシ読み取りタイムアウトは、それらのストリームを途中で頻繁に切断します（`benchmark.mjs` はこれらを `Network/SSE disconnect errors` として表面化させます）。`agy-fast` はサードパーティのプロキシ設定を読んだり変更したりすることは決してありません。その代わりに、Antigravity の API ドメインを**静的で低損失の TCP ノード**（`url-test` ではない）に固定し、プロキシクライアントで TCP KeepAlive を有効にしてください：
 
 <details>
 <summary>コピー可能なプロキシルーティングテンプレート（Clash / Mihomo Merge Override、Surge、sing-box）</summary>
