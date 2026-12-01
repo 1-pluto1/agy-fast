@@ -787,6 +787,18 @@ function withNonInteractiveGitEnv(baseEnv = process.env, platform = process.plat
   return result;
 }
 async function runShellCommandAsync(command, options) {
+  if (options.signal?.aborted) {
+    return {
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    };
+  }
   const effectiveOptions = {
     ...options,
     env: withNonInteractiveGitEnv(options.env)
@@ -825,6 +837,18 @@ async function runShellCommandAsync(command, options) {
   return spawnAndCollect(command, [], true, effectiveOptions);
 }
 function spawnAndCollect(commandOrBin, args, shell, options) {
+  if (options.signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      aborted: true,
+      durationMs: 0,
+      stdout: "",
+      stderr: "",
+      truncated: false
+    });
+  }
   const startMs = Date.now();
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
   const detached = process.platform !== "win32";
@@ -834,6 +858,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     let stdoutTruncated = false;
     let stderrTruncated = false;
     let timedOut = false;
+    let aborted = false;
     let settled = false;
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -862,7 +887,9 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     }
     let settleFallbackTimer = null;
     let sigkillTimer = null;
+    let onAbort = null;
     const timer = setTimeout(() => {
+      if (settled || aborted || timedOut) return;
       timedOut = true;
       sigkillTimer = killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
@@ -879,10 +906,14 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       clearTimeout(timer);
       if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (onAbort) {
+        options.signal?.removeEventListener("abort", onAbort);
+      }
       resolve({
         exitCode,
         signal,
         timedOut,
+        ...aborted ? { aborted: true } : {},
         durationMs: Date.now() - startMs,
         stdout: decodeProcessOutput(Buffer.concat(stdoutChunks), stdoutTruncated),
         stderr: decodeProcessOutput(Buffer.concat(stderrChunks), stderrTruncated),
@@ -926,6 +957,24 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
+    if (options.signal) {
+      onAbort = () => {
+        if (settled || timedOut || aborted) return;
+        aborted = true;
+        clearTimeout(timer);
+        sigkillTimer = killChildTree(child.pid, detached);
+        settleFallbackTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(null, "SIGKILL");
+        }, 1500);
+        settleFallbackTimer.unref();
+      };
+      options.signal.addEventListener("abort", onAbort, { once: true });
+      if (options.signal.aborted) {
+        onAbort();
+      }
+    }
   });
 }
 var cachedRgAvailable = null;
@@ -10631,6 +10680,13 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   } catch {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
+  if (input.failFast !== void 0 && typeof input.failFast !== "boolean") {
+    return {
+      text: "Error: 'failFast' must be a boolean.",
+      isError: true
+    };
+  }
+  const failFast = input.failFast === true;
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
   const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
@@ -10690,26 +10746,46 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
   const safeBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? Math.max(100, Math.trunc(budgetMs)) : MCP_CALL_BUDGET_SEC * 1e3;
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
+  const abortController = failFast ? new AbortController() : null;
   const outcomes = await mapWithConcurrency(
     normalized,
     concurrency,
     async (spec) => {
+      if (abortController?.signal.aborted) {
+        return { spec, result: null, passed: false, skippedByFailFast: true };
+      }
       const remainingMs = deadline - performance.now();
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const result = await runShellCommandAsync(spec.command, {
         cwd: spec.cwd,
-        timeoutMs: Math.min(spec.timeoutMs, remainingMs)
+        timeoutMs: Math.min(spec.timeoutMs, remainingMs),
+        ...abortController ? { signal: abortController.signal } : {}
       });
+      if (result.aborted) {
+        return { spec, result, passed: false, cancelledByFailFast: true };
+      }
       const passed = !result.error && !result.timedOut && result.exitCode === 0;
+      if (!passed && abortController && !abortController.signal.aborted) {
+        abortController.abort();
+      }
       return { spec, result, passed };
     }
   );
   const wallMs = Math.round(performance.now() - wallStart);
   const passedCount = outcomes.filter((o) => o.passed).length;
-  const notRunCount = outcomes.filter((o) => !o.result).length;
-  const failedCount = outcomes.length - passedCount - notRunCount;
+  const skippedCount = outcomes.filter((o) => o.skippedByFailFast).length;
+  const cancelledCount = outcomes.filter((o) => o.cancelledByFailFast).length;
+  const notRunCount = outcomes.filter((o) => !o.result && !o.skippedByFailFast).length;
+  const failedCount = outcomes.length - passedCount - skippedCount - cancelledCount - notRunCount;
   const counts = [`${passedCount}/${outcomes.length} passed`];
   if (failedCount > 0) counts.push(`${failedCount} failed`);
+  if (cancelledCount > 0 && skippedCount > 0) {
+    counts.push(`${cancelledCount} cancelled, ${skippedCount} skipped (failFast)`);
+  } else if (cancelledCount > 0) {
+    counts.push(`${cancelledCount} cancelled (failFast)`);
+  } else if (skippedCount > 0) {
+    counts.push(`${skippedCount} skipped (failFast)`);
+  }
   if (notRunCount > 0) {
     counts.push(
       `${notRunCount} not run (call time budget of ${Math.round(safeBudgetMs / 1e3)}s used up; run them in another call)`
@@ -10772,7 +10848,39 @@ $ ${displayCmd}
   };
   const fullModeTip = '\nTip: omit outputMode (defaults to "compact") for pass/fail checks to preserve failure logs.';
   const fullModeTipBytes = Buffer.byteLength(fullModeTip, "utf8");
-  const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed }) => {
+  const fullPreparedEntries = outputMode === "full" ? outcomes.map(({ spec, result, passed, skippedByFailFast, cancelledByFailFast }) => {
+    if (skippedByFailFast) {
+      const headerLine2 = `- [SKIPPED] ${spec.name}`;
+      const rawBody2 = "skipped (failFast)";
+      const fullBlock2 = `${headerLine2} (\`${spec.command}\`): ${rawBody2}`;
+      return {
+        notRun: false,
+        isFailFastStop: true,
+        spec,
+        headerLine: headerLine2,
+        fullPrefix: "",
+        rawBody: rawBody2,
+        fullBlock: fullBlock2,
+        charSize: fullBlock2.length,
+        byteSize: Buffer.byteLength(fullBlock2, "utf8")
+      };
+    }
+    if (cancelledByFailFast && result) {
+      const headerLine2 = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+      const rawBody2 = "cancelled (failFast)";
+      const fullBlock2 = `${headerLine2} (\`${spec.command}\`): ${rawBody2}`;
+      return {
+        notRun: false,
+        isFailFastStop: true,
+        spec,
+        headerLine: headerLine2,
+        fullPrefix: "",
+        rawBody: rawBody2,
+        fullBlock: fullBlock2,
+        charSize: fullBlock2.length,
+        byteSize: Buffer.byteLength(fullBlock2, "utf8")
+      };
+    }
     if (!result) {
       return { notRun: true, spec };
     }
@@ -10789,6 +10897,7 @@ $ ${spec.command}
     const fullBlock = `${fullPrefix}${rawBody}`;
     return {
       notRun: false,
+      isFailFastStop: false,
       spec,
       headerLine,
       fullPrefix,
@@ -10807,7 +10916,31 @@ $ ${spec.command}
     compactPassPrepared = [];
     compactFailPrepared = [];
     for (let i = 0; i < outcomes.length; i++) {
-      const { spec, result, passed } = outcomes[i];
+      const { spec, result, passed, skippedByFailFast, cancelledByFailFast } = outcomes[i];
+      if (skippedByFailFast) {
+        const compactHeader = `- [SKIPPED] ${spec.name}`;
+        const body = "skipped (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          truncated: false
+        });
+        continue;
+      }
+      if (cancelledByFailFast && result) {
+        const compactHeader = `- [CANCELLED ${result.durationMs}ms] ${spec.name}`;
+        const body = "cancelled (failFast)";
+        compactPassPrepared.push({
+          index: i,
+          compactHeader,
+          body,
+          fullBlock: `${compactHeader} (\`${spec.command}\`): ${body}`,
+          truncated: false
+        });
+        continue;
+      }
       if (!result) continue;
       if (passed) {
         const meta = formatCompactCommandOutputWithMeta({
@@ -10905,6 +11038,13 @@ $ ${spec.command}
         }
         truncated = true;
         fullModeTruncated = true;
+        if (entry.isFailFastStop) {
+          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+          if (compactLine.length <= charShare && Buffer.byteLength(compactLine, "utf8") <= byteShare) {
+            return compactLine;
+          }
+          return sliceUtf8Bytes(sliceSafeChars(compactLine, charShare), byteShare);
+        }
         const prefix = formatCmdHeaderPrefix(
           entry.headerLine,
           entry.spec.command,
@@ -10934,8 +11074,8 @@ $ ${spec.command}
       let passChars = 0;
       let passBytes = 0;
       for (let i = 0; i < outcomes.length; i++) {
-        const { spec, result } = outcomes[i];
-        if (!result) {
+        const { spec, result, skippedByFailFast } = outcomes[i];
+        if (!result && !skippedByFailFast) {
           const block = formatNotRunBlock(spec, availChars);
           blocks[i] = block;
           notRunChars += block.length;
@@ -11151,7 +11291,17 @@ $ ${spec.command}
 }
 function buildRunChecksSpillContent(summaryHeader, outcomes) {
   const sections = [summaryHeader];
-  for (const { spec, result, passed } of outcomes) {
+  for (const { spec, result, passed, skippedByFailFast, cancelledByFailFast } of outcomes) {
+    if (skippedByFailFast) {
+      sections.push(`- [SKIPPED] ${spec.name} (\`${spec.command}\`): skipped (failFast)`);
+      continue;
+    }
+    if (cancelledByFailFast && result) {
+      sections.push(
+        `- [CANCELLED ${result.durationMs}ms] ${spec.name} (\`${spec.command}\`): cancelled (failFast)`
+      );
+      continue;
+    }
     if (!result) {
       sections.push(`## [NOT RUN] ${spec.name}
 $ ${spec.command}`);
@@ -11221,7 +11371,7 @@ function formatCliUsage() {
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
@@ -11439,7 +11589,7 @@ var VALID_FLAGS_HINT = {
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
   apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
-  run_checks: "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin"
+  run_checks: "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --file --from-file --stdin"
 };
 function parseToolFlags(tool, rawArgs) {
   const opts = {
@@ -11643,6 +11793,14 @@ function parseToolFlags(tool, rawArgs) {
       }
       if (arg === "--timeout") {
         opts.timeoutSec = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--fail-fast" || arg === "--fail-fast=true") {
+        opts.failFast = true;
+        continue;
+      }
+      if (arg === "--fail-fast=false") {
+        opts.failFast = false;
         continue;
       }
     } else if (tool === "apply_edits") {
@@ -11928,6 +12086,7 @@ async function runAgyFastCli(argv, io = {}) {
         ...opts.outputMode !== void 0 ? { outputMode: opts.outputMode } : {},
         ...opts.concurrency !== void 0 ? { concurrency: opts.concurrency } : {},
         ...opts.timeoutSec !== void 0 ? { timeoutSec: opts.timeoutSec } : {},
+        ...opts.failFast !== void 0 ? { failFast: opts.failFast } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     } else {
@@ -11944,6 +12103,7 @@ async function runAgyFastCli(argv, io = {}) {
         ...opts.outputMode !== void 0 ? { outputMode: opts.outputMode } : {},
         ...opts.concurrency !== void 0 ? { concurrency: opts.concurrency } : {},
         ...opts.timeoutSec !== void 0 ? { timeoutSec: opts.timeoutSec } : {},
+        ...opts.failFast !== void 0 ? { failFast: opts.failFast } : {},
         ...opts.maxChars !== void 0 ? { maxChars: opts.maxChars } : {}
       };
     }
@@ -11954,7 +12114,7 @@ async function runAgyFastCli(argv, io = {}) {
   return shouldCliExitNonZero(tool, result) ? 1 : 0;
 }
 function shouldCliExitNonZero(tool, result) {
-  return result.isError || tool === "run_checks" && /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+failed|[1-9]\d*\s+not run)\b/.test(
+  return result.isError || tool === "run_checks" && /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+(?:failed|not run|cancelled|skipped))\b/.test(
     result.text
   ) || tool === "apply_edits" && /(?:^|\n)Verify \[(?:FAIL|TIMEOUT|ERROR)\b/.test(result.text);
 }
@@ -13665,7 +13825,7 @@ function createAgyFastServer(options = {}) {
     server.registerTool(
       applySchemaCompat({
         name: "run_checks",
-        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; commands that cannot start are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
+        description: `Batch >=2 independent non-interactive shell commands concurrently (for 1 lightweight command, prefer run_command). outputMode 'compact' (default) keeps 1-line pass summary + failures; 'full' keeps all passing stdout. concurrency default 4; failFast aborts remaining cmds on first failure. Per-cmd timeoutSec default 60; shared ${MCP_CALL_BUDGET_SEC}s budget (agy drops results at 180s; unstarted cmds are marked not run). Absolute cwd if no roots/list (Desktop 2.0 Hub); command.cwd overrides; name is label. maxChars default 8000; 8800 UTF-8 bytes total.`,
         inputSchema: {
           type: "object",
           properties: {
@@ -13688,6 +13848,7 @@ function createAgyFastServer(options = {}) {
             concurrency: { type: "integer", minimum: 1, maximum: 8 },
             timeoutSec: { type: "integer", minimum: 1, maximum: MCP_CALL_BUDGET_SEC },
             outputMode: { type: "string", enum: ["compact", "full"] },
+            failFast: { type: "boolean" },
             maxChars: { type: "integer", minimum: 500, maximum: 8800 }
           },
           required: ["commands"]

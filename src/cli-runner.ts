@@ -67,7 +67,7 @@ export function formatCliUsage(): string {
     "                          [--output-mode content|files_with_matches|count] [--sort-by path|mtime]",
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
-    "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
+    "  check   | run_checks    <cmd...> [--compact|--full] [--fail-fast] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
     "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
@@ -339,7 +339,7 @@ const VALID_FLAGS_HINT: Record<CliCanonicalTool, string> = {
   apply_edits:
     "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks:
-    "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin",
+    "--cwd --compact --full --output-mode --fail-fast --concurrency --timeout --max-chars --json --file --from-file --stdin",
 };
 
 interface ParsedCliOptions {
@@ -361,6 +361,7 @@ interface ParsedCliOptions {
   outputMode?: "compact" | "full";
   concurrency?: number;
   timeoutSec?: number;
+  failFast?: boolean;
   // edit flags
   bestEffort?: boolean;
   dryRun?: boolean;
@@ -577,6 +578,14 @@ function parseToolFlags(tool: CliCanonicalTool, rawArgs: string[]): ParsedCliOpt
       }
       if (arg === "--timeout") {
         opts.timeoutSec = parseIntFlag(arg, consumeValue());
+        continue;
+      }
+      if (arg === "--fail-fast" || arg === "--fail-fast=true") {
+        opts.failFast = true;
+        continue;
+      }
+      if (arg === "--fail-fast=false") {
+        opts.failFast = false;
         continue;
       }
     } else if (tool === "apply_edits") {
@@ -893,6 +902,7 @@ export async function runAgyFastCli(
         ...(opts.outputMode !== undefined ? { outputMode: opts.outputMode } : {}),
         ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
         ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.failFast !== undefined ? { failFast: opts.failFast } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     } else {
@@ -908,6 +918,7 @@ export async function runAgyFastCli(
         ...(opts.outputMode !== undefined ? { outputMode: opts.outputMode } : {}),
         ...(opts.concurrency !== undefined ? { concurrency: opts.concurrency } : {}),
         ...(opts.timeoutSec !== undefined ? { timeoutSec: opts.timeoutSec } : {}),
+        ...(opts.failFast !== undefined ? { failFast: opts.failFast } : {}),
         ...(opts.maxChars !== undefined ? { maxChars: opts.maxChars } : {}),
       };
     }
@@ -925,7 +936,7 @@ export function shouldCliExitNonZero(
   return (
     result.isError ||
     (tool === "run_checks" &&
-      /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+failed|[1-9]\d*\s+not run)\b/.test(
+      /^Checks:\s+\d+\/\d+\s+passed,\s+(?:[1-9]\d*\s+(?:failed|not run|cancelled|skipped))\b/.test(
         result.text,
       )) ||
     (tool === "apply_edits" &&
