@@ -257,12 +257,11 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       return;
     }
     let settleFallbackTimer = null;
-    let sigkillTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
-      sigkillTimer = killChildTree(child.pid, detached);
+      killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -275,7 +274,6 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
@@ -333,7 +331,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
-        sigkillTimer = killChildTree(child.pid, detached);
+        killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -342,9 +340,6 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         settleFallbackTimer.unref();
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
-      if (options.signal.aborted) {
-        onAbort();
-      }
     }
   });
 }

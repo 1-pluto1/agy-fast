@@ -1615,7 +1615,179 @@ describe("run_checks", () => {
         else process.env.GEMINI_HOME = prevGeminiHome;
       }
 
-      // 5. Already-aborted AbortSignal unit test on runShellCommandAsync & execBinaryAsync (zero spawn)
+      // 5. outputMode: "full" + failFast must collapse long [SKIPPED]/[CANCELLED] commands
+      //    BEFORE water-fill budgeting so verbose [FAIL] diagnostics are not starved.
+      const bigFailScript = path.join(tmpDir, "big-fail.mjs");
+      await fs.writeFile(
+        bigFailScript,
+        'for (let i = 0; i < 160; i++) console.error(`BIG_FAIL_LINE_${String(i).padStart(3, "0")}: ${"z".repeat(45)}`); process.exit(1);\n',
+        "utf8",
+      );
+      const longArg = "x".repeat(900);
+      const fullStarveRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        outputMode: "full",
+        concurrency: 1,
+        maxChars: 8_000,
+        commands: [
+          { name: "big-fail", command: `${nodeBin} ${JSON.stringify(bigFailScript)}` },
+          ...Array.from({ length: 8 }, (_, i) => ({
+            name: `skip-${i + 1}`,
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(path.join(tmpDir, `s-${i}.m`))} ${longArg}`,
+          })),
+        ],
+      });
+      assert.equal(fullStarveRes.isError, false);
+      assert.ok(fullStarveRes.text.length <= 8_000);
+      assert.match(fullStarveRes.text, /- \[SKIPPED\] skip-1: skipped \(failFast\)/);
+      // Without pre-water-fill collapsing, [FAIL] was starved to ~880 chars (only ~14 lines).
+      // With collapsing, [FAIL] receives >6,000 chars of the 8,000-char budget.
+      assert.ok(
+        fullStarveRes.text.length >= 6_000,
+        `Expected [FAIL] to use freed budget (>=6000 chars), got ${fullStarveRes.text.length}`,
+      );
+      assert.match(fullStarveRes.text, /BIG_FAIL_LINE_000/);
+      assert.match(fullStarveRes.text, /BIG_FAIL_LINE_159/);
+
+      // 6. Timeout-triggered failFast cancels slow peer and skips queued command
+      const timeoutSleepScript = path.join(tmpDir, "timeout-sleep.mjs");
+      const timeoutQueuedMarker = path.join(tmpDir, "timeout-queued.marker");
+      await fs.writeFile(timeoutSleepScript, "setTimeout(() => {}, 15000);\n", "utf8");
+      const tTimeoutStart = Date.now();
+      const timeoutFailFastRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 2,
+        commands: [
+          {
+            name: "cmd-timeout",
+            command: `${nodeBin} ${JSON.stringify(timeoutSleepScript)}`,
+            timeoutSec: 1,
+          },
+          {
+            name: "peer-sleep",
+            command: `${nodeBin} ${JSON.stringify(timeoutSleepScript)}`,
+          },
+          {
+            name: "queued-after-timeout",
+            command: `${nodeBin} ${JSON.stringify(markerScript)} ${JSON.stringify(timeoutQueuedMarker)}`,
+          },
+        ],
+      });
+      const timeoutWallMs = Date.now() - tTimeoutStart;
+      assert.equal(timeoutFailFastRes.isError, false);
+      assert.ok(timeoutWallMs < 6_000, `Expected timeout failFast <6000ms, got ${timeoutWallMs}ms`);
+      assert.match(timeoutFailFastRes.text, /\[TIMEOUT/);
+      assert.match(timeoutFailFastRes.text, /- \[CANCELLED \d+ms\] peer-sleep/);
+      assert.match(timeoutFailFastRes.text, /- \[SKIPPED\] queued-after-timeout/);
+      assert.equal(
+        await fs.access(timeoutQueuedMarker).then(() => true, () => false),
+        false,
+        "Queued command after timeout failFast must not execute",
+      );
+
+      // 7. Simultaneous 4-way failure race under failFast: true stays clean with valid counts
+      const simFailScript = path.join(tmpDir, "sim-fail.mjs");
+      await fs.writeFile(
+        simFailScript,
+        'setTimeout(() => { console.error("SIM_BOOM"); process.exit(1); }, 60);\n',
+        "utf8",
+      );
+      const simRes = await runChecks({
+        cwd: tmpDir,
+        failFast: true,
+        concurrency: 4,
+        commands: [
+          { name: "f1", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f2", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f3", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+          { name: "f4", command: `${nodeBin} ${JSON.stringify(simFailScript)}` },
+        ],
+      });
+      assert.equal(simRes.isError, false);
+      assert.match(simRes.text, /^Checks: 0\/4 passed, [1-4] failed/);
+
+      // 8. POSIX SIGTERM-ignoring grandchild with redirected stdio must still be SIGKILL'd
+      //    after parent shell exits on SIGTERM (regression for finish() clearing sigkillTimer)
+      if (process.platform !== "win32") {
+        const gcPidFile = path.join(tmpDir, "grandchild.pid");
+        const gcSpawnerScript = path.join(tmpDir, "gc-spawner.mjs");
+        const gcChildScript = path.join(tmpDir, "gc-ignore-sigterm.mjs");
+        await fs.writeFile(
+          gcChildScript,
+          "process.on('SIGTERM', () => {}); setTimeout(() => {}, 20000);\n",
+          "utf8",
+        );
+        await fs.writeFile(
+          gcSpawnerScript,
+          [
+            'import { spawn } from "node:child_process";',
+            'import fs from "node:fs";',
+            `const gc = spawn(process.execPath, [${JSON.stringify(gcChildScript)}], { stdio: "ignore" });`,
+            `fs.writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid), "utf8");`,
+            'process.on("SIGTERM", () => process.exit(143));',
+            "setTimeout(() => {}, 20000);",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+        const failAfterGcScript = path.join(tmpDir, "fail-after-gc.mjs");
+        await fs.writeFile(
+          failAfterGcScript,
+          [
+            'import fs from "node:fs";',
+            "const waitUntil = Date.now() + 3000;",
+            `while (!fs.existsSync(${JSON.stringify(gcPidFile)}) && Date.now() < waitUntil) {`,
+            "  await new Promise((r) => setTimeout(r, 20));",
+            "}",
+            "await new Promise((r) => setTimeout(r, 80));",
+            'console.error("GC_TRIGGER_FAIL");',
+            "process.exit(1);",
+          ].join("\n") + "\n",
+          "utf8",
+        );
+
+        const gcRes = await runChecks({
+          cwd: tmpDir,
+          failFast: true,
+          concurrency: 2,
+          commands: [
+            { name: "trigger-fail", command: `${nodeBin} ${JSON.stringify(failAfterGcScript)}` },
+            { name: "spawn-sigterm-immune-gc", command: `${nodeBin} ${JSON.stringify(gcSpawnerScript)}` },
+          ],
+        });
+        assert.equal(gcRes.isError, false);
+        assert.match(gcRes.text, /GC_TRIGGER_FAIL/);
+        assert.match(gcRes.text, /- \[CANCELLED \d+ms\] spawn-sigterm-immune-gc/);
+        const gcPid = Number((await fs.readFile(gcPidFile, "utf8")).trim());
+        assert.ok(Number.isInteger(gcPid) && gcPid > 0, `Invalid grandchild PID: ${gcPid}`);
+        // Wait past the 400ms POSIX SIGKILL timer for PGID -pid teardown
+        let gcAlive = true;
+        const killDeadline = Date.now() + 2_500;
+        while (Date.now() < killDeadline) {
+          try {
+            process.kill(gcPid, 0);
+            await new Promise((r) => setTimeout(r, 80));
+          } catch {
+            gcAlive = false;
+            break;
+          }
+        }
+        if (gcAlive) {
+          try {
+            process.kill(gcPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        assert.equal(
+          gcAlive,
+          false,
+          `SIGTERM-ignoring grandchild PID ${gcPid} survived failFast abort`,
+        );
+      }
+
+      // 9. Already-aborted AbortSignal unit test on runShellCommandAsync & execBinaryAsync (zero spawn)
       const noSpawnMarker = path.join(tmpDir, "no-spawn.marker");
       const preAborted = new AbortController();
       preAborted.abort();

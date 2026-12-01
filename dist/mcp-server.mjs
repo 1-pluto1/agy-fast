@@ -886,12 +886,11 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       return;
     }
     let settleFallbackTimer = null;
-    let sigkillTimer = null;
     let onAbort = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
-      sigkillTimer = killChildTree(child.pid, detached);
+      killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -904,7 +903,6 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
@@ -962,7 +960,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
-        sigkillTimer = killChildTree(child.pid, detached);
+        killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -971,9 +969,6 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
         settleFallbackTimer.unref();
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
-      if (options.signal.aborted) {
-        onAbort();
-      }
     }
   });
 }
@@ -11003,7 +10998,7 @@ $ ${spec.command}
     let fullModeTruncated = false;
     let blocks;
     if (outputMode === "full" && fullPreparedEntries) {
-      const rawEntries = fullPreparedEntries.map((entry) => {
+      const initialRawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
           const block = formatNotRunBlock(entry.spec, availChars);
           return {
@@ -11015,6 +11010,24 @@ $ ${spec.command}
         }
         return entry;
       });
+      const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const needsFailFastCollapse = initialRawChars > availChars || initialRawBytes > availBytes;
+      const rawEntries = needsFailFastCollapse ? initialRawEntries.map((entry) => {
+        if (!entry.notRun && entry.isFailFastStop) {
+          const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+          if (compactLine !== entry.fullBlock) {
+            truncated = true;
+          }
+          return {
+            ...entry,
+            fullBlock: compactLine,
+            charSize: compactLine.length,
+            byteSize: Buffer.byteLength(compactLine, "utf8")
+          };
+        }
+        return entry;
+      }) : initialRawEntries;
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
       const willTruncateFull = totalRawFullChars > availChars || totalRawFullBytes > availBytes;

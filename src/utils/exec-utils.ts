@@ -986,12 +986,11 @@ function spawnAndCollect(
     }
 
     let settleFallbackTimer: NodeJS.Timeout | null = null;
-    let sigkillTimer: NodeJS.Timeout | null = null;
     let onAbort: (() => void) | null = null;
     const timer = setTimeout(() => {
       if (settled || aborted || timedOut) return;
       timedOut = true;
-      sigkillTimer = killChildTree(child.pid, detached);
+      killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -1009,7 +1008,6 @@ function spawnAndCollect(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (sigkillTimer) clearTimeout(sigkillTimer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
       if (onAbort) {
         options.signal?.removeEventListener("abort", onAbort);
@@ -1072,7 +1070,7 @@ function spawnAndCollect(
         if (settled || timedOut || aborted) return;
         aborted = true;
         clearTimeout(timer);
-        sigkillTimer = killChildTree(child.pid, detached);
+        killChildTree(child.pid, detached);
         settleFallbackTimer = setTimeout(() => {
           child.stdout?.destroy();
           child.stderr?.destroy();
@@ -1081,9 +1079,6 @@ function spawnAndCollect(
         settleFallbackTimer.unref();
       };
       options.signal.addEventListener("abort", onAbort, { once: true });
-      if (options.signal.aborted) {
-        onAbort();
-      }
     }
   });
 }

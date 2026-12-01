@@ -673,7 +673,7 @@ export async function runChecks(
     if (outputMode === "full" && fullPreparedEntries) {
       // True water-filling in full mode (short/empty commands donate 100% of unused budget
       // to rich commands) combined with single-pass Head-Tail folding + header capping.
-      const rawEntries = fullPreparedEntries.map((entry) => {
+      const initialRawEntries = fullPreparedEntries.map((entry) => {
         if (entry.notRun) {
           const block = formatNotRunBlock(entry.spec, availChars);
           return {
@@ -685,6 +685,31 @@ export async function runChecks(
         }
         return entry;
       });
+
+      const initialRawChars = initialRawEntries.reduce((sum, e) => sum + e.charSize, 0);
+      const initialRawBytes = initialRawEntries.reduce((sum, e) => sum + e.byteSize, 0);
+      const needsFailFastCollapse =
+        initialRawChars > availChars || initialRawBytes > availBytes;
+
+      // Collapse verbose [SKIPPED]/[CANCELLED] command echoes BEFORE water-fill
+      // budgeting when the batch overflows so they never starve [FAIL] diagnostics.
+      const rawEntries = needsFailFastCollapse
+        ? initialRawEntries.map((entry) => {
+            if (!entry.notRun && entry.isFailFastStop) {
+              const compactLine = `${entry.headerLine}: ${entry.rawBody}`;
+              if (compactLine !== entry.fullBlock) {
+                truncated = true;
+              }
+              return {
+                ...entry,
+                fullBlock: compactLine,
+                charSize: compactLine.length,
+                byteSize: Buffer.byteLength(compactLine, "utf8"),
+              };
+            }
+            return entry;
+          })
+        : initialRawEntries;
 
       const totalRawFullChars = rawEntries.reduce((sum, e) => sum + e.charSize, 0);
       const totalRawFullBytes = rawEntries.reduce((sum, e) => sum + e.byteSize, 0);
