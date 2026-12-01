@@ -12989,7 +12989,7 @@ function detectPluginInstallDir(candidateDir, scriptPluginRoot, env = process.en
 }
 
 // src/mcp-server-core.ts
-var SERVER_VERSION = "0.3.3";
+var SERVER_VERSION = "0.3.4";
 var DEFAULT_PLUGIN_ROOT = path9.resolve(
   path9.dirname(fileURLToPath2(import.meta.url)),
   ".."
