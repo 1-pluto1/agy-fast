@@ -316,7 +316,7 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ### ゼロレイテンシのバックグラウンド更新チェッカー（デフォルトは通知のみ）
 
 - **セッション起動コスト 0 ms、デフォルトでは無言のコード置き換えなし：** **4時間** ごとに、`SessionStart` がワークスペーススナップショットを出力した*後*に、デタッチされたバックグラウンドチェッカー（`dist/updater.mjs`）を起動します。デフォルト（`notify` モード）では、GitHub のリリースタグを**確認するだけ**で、次の新しいセッションで1回だけ通知を表示します。明示的に `update` / `update --prompt` を実行するか、`config --auto-update auto` でオプトインしない限り、ローカルの `dist/*.mjs` や `rules/AGENTS.md` を無言で上書きすることは**決してありません**。
-- **入れ替え前に検証（更新時）：** 隔離されたステージングディレクトリにクローンし、**ライブ MCP スモークテスト**を実行して、ランタイムファイルをアトミックに置き換えます。壊れたリリースは自動的に拒否され、ユーザーが作成した `rules/AGENTS.local.md` は保持されます（Antigravity が読み込むよう、`---\ntrigger: always_on\n---` の YAML フロントマターを追加してください。`git clone` インストールでは gitignore されます）。
+- **入れ替え前に検証（更新時）：** 注釈付きタグ（`^{}`）を実際のコミット SHA に展開し、`knownTagCommits` を固定して強制再タグ／乗っ取りリリースを拒否（`--force` 指定時も含む）。隔離されたステージングディレクトリへ LF 正規化でクローンし、クローン後の `HEAD` をフェイルクローズ検証および GitHub Release の `SHA256SUMS.txt` ダイジェスト照合、さらに**ライブ MCP スモークテスト**を実行したうえでランタイムファイルをアトミックに置き換えます。破損や改ざんのあるリリースは自動的に拒否され、ユーザーが作成した `rules/AGENTS.local.md` は保持されます（Antigravity が読み込むよう、`---\ntrigger: always_on\n---` の YAML フロントマターを追加してください。`git clone` インストールでは gitignore されます）。
 - **設計上の安全性：** `--link` の開発用シンボリックリンクと、ダーティな git リポジトリは、`auto` が有効でも**決して上書きされません**。すべての更新チェックを恒久的に無効化するには、`config --auto-update off` または `AGY_FAST_AUTO_UPDATE=off` を使います。
 
 <details>
@@ -345,12 +345,12 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 ## ポリシー準拠と安全性
 
 - **公式インターフェースのみ：** ドキュメント化された Antigravity 拡張 API（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）だけで構築されています。
-- **ワークスペースの書き込み境界と `.git` ガード：** `apply_edits` はデフォルトで書き込みと `verify.cwd` をワークスペースの `cwd` 内に強制し（`../`、外部の絶対パス、シンボリックリンクによる脱出、`.git` の内部メタデータをブロック。`AGY_FAST_ALLOW_OUTSIDE_CWD=1` で明示的にオプトアウト可）、`rules/AGENTS.md` は読み取り専用の Plan Mode での書き込みツールの呼び出しを禁止します。
-- **無言のリモートコード置き換えなし：** バックグラウンド更新チェックはデフォルトで **`notify` のみ**（`auto` はオプトイン、`off` はすべてのネットワーク確認を無効化）。
+- **ワークスペース書き込み境界、`.git` ガード、安全なアトミックコミット：** `apply_edits` はデフォルトで書き込みと `verify.cwd` をワークスペースの `cwd` 内に強制し（`../`、外部の絶対パス、シンボリックリンク／ディレクトリ・シンボリックリンクによる脱出、`.git` の内部メタデータをブロック。`AGY_FAST_ALLOW_OUTSIDE_CWD=1` で明示的にオプトアウト可）、プロセス内のコミットを直列化して書き込み前の外部変更やシンボリックリンクすり替えを拒否します。さらに `rules/AGENTS.md` は読み取り専用の Plan Mode での書き込みツールの呼び出しを禁止します。
+- **タグ乗っ取り対策、`SHA256SUMS.txt` 検証、SLSA ビルド来歴（`v0.3.4+`）：** バックグラウンド更新チェックはデフォルトで **`notify` のみ**（`auto` はオプトイン、`off` はすべてのネットワーク確認を無効化）とし、対象コミット SHA と GitHub 比較 diff URL を表示します。更新時は注釈付きタグ（`^{}`）を展開し `knownTagCommits` を固定して強制再タグ／乗っ取りリリースを拒否（`--force` でも拒否）、クローン後の `HEAD` をフェイルクローズ検証、Release の `SHA256SUMS.txt` ダイジェストを定数時間 `timingSafeEqual` で照合します（Windows でも LF 固定クローン。厳格モードは `AGY_FAST_REQUIRE_CHECKSUMS=1`）。CI／Release ワークフローは全 GitHub Actions を40文字のコミット SHA に固定し、SLSA ビルド来歴証明（`actions/attest-build-provenance`）を公開します。
+- **最小権限の読み取り専用＆プロジェクト単位の分離：** `--tools batch_search,quick_outline,read_slices`（または `AGY_FAST_TOOLS`）で MCP サーバーをいつでも読み取り専用に制限でき、`--project` で単一リポジトリのみにスコープ可能です。
 - **安全性やバイナリの改変なし：** クライアントバイナリへのパッチ、認証の変更、Antigravity に組み込まれた安全性評価のバイパスは行いません。
-- **ステップごとにブロックするフックはゼロ：** `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop` のフックは登録しません。
-- **フェイルオープンな起動フック：** ディレクトリが読めない場合や stdin が不正な場合、`SessionStart` は `{}` を返してクリーンに終了します — セッションをブロックすることは決してありません。
-- **ローカルファーストで監査可能：** 5つの MCP ツールとベンチマーク CLI はすべて100%ローカルで動作し、コードやトランスクリプトのアップロードはゼロです。同梱の `dist/*.mjs` バンドルは非圧縮の ESM で、実行されるすべての行を直接監査できます。
+- **ステップごとのブロックフックはゼロ＆フェイルオープン起動：** `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop` のフックは登録しません。ディレクトリが読めない場合や stdin が不正な場合、`SessionStart` は `{}` を返してクリーンに終了し、セッションをブロックすることは決してありません。
+- **ローカルファースト、ランタイム依存ゼロ、2分で独立監査可能：** 5つの MCP ツールとベンチマーク CLI はすべて100%ローカルで動作し、コードやトランスクリプトのアップロードはゼロ、ランタイム `dependencies` もゼロです。同梱の `dist/*.mjs` バンドルは非圧縮の ESM で、`src/` からバイト単位で再現可能です。2分で確認できる独立検証手順（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt`、`gh attestation verify`）は [`SECURITY.md`](SECURITY.md) を参照してください。
 
 ## FAQ
 

@@ -314,7 +314,7 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ### 零启动延迟的后台更新检查（默认仅提醒）
 
 - **0 ms 启动阻塞，默认绝不静默替换代码**：每 **4 小时**在 `SessionStart` 吐出快照*之后*，异步拉起完全分离的后台检查进程（`dist/updater.mjs`）。默认处于 **`notify`（仅提醒）模式**——仅检测 GitHub Release 标签并在下一次新会话开头展示一次性提醒，**不会**在后台静默覆盖本地 `dist/*.mjs` 或 `rules/AGENTS.md`；需更新时手动运行 `update` / `update --prompt`，或显式执行 `config --auto-update auto` 开启自动更新。
-- **先验证、再原子替换（更新时）**：克隆至隔离暂存目录并完成 **MCP 实时冒烟校验**后，再按文件原子替换；损坏版本会被自动拦截，且用户自定义的 `rules/AGENTS.local.md`（需带 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 加载，已加入 `.gitignore`）在更新与手动重装时均会被完整保留。
+- **先验证、再原子替换（更新时）**：剥离 annotated tag（`^{}`）获取真实 commit SHA 并持久化 `knownTagCommits` 防 tag 劫持（强制拦截同版本 force re-tag，含 `--force`），在隔离暂存目录强制 LF 检出后 fail-closed 校验克隆 `HEAD`、核对 GitHub Release `SHA256SUMS.txt` 摘要并完成 **MCP 实时冒烟校验**，最后按文件原子替换；损坏或被篡改的版本会被自动拦截，且用户自定义的 `rules/AGENTS.local.md`（需带 `---\ntrigger: always_on\n---` YAML frontmatter 以便 Antigravity 加载，已加入 `.gitignore`）在更新与手动重装时均会被完整保留。
 - **安全保护**：即使开启 `auto`，`--link` 开发软链接与有未提交改动的仓库也**绝不覆盖**（仅提示）。随时可通过 `config --auto-update off` 或 `AGY_FAST_AUTO_UPDATE=off` 完全关闭联网检查。
 
 <details>
@@ -343,12 +343,12 @@ node dist/benchmark.mjs compare --before ./before/transcript.jsonl --after ./aft
 ## 合规与安全
 
 - **严格遵守官方接口**：仅使用 Antigravity 官方文档定义的插件扩展机制（`plugin.json`、`mcp_config.json`、`hooks.json`、`rules/AGENTS.md`）。
-- **工作区写边界与 `.git` 防护**：`apply_edits` 默认将写入路径与 `verify.cwd` 严格限制在当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接逃逸与 `.git` 内部元数据；跨工作区写入需显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`），并在 `rules/AGENTS.md` 中明示只读 Plan Mode 禁止调用写工具。
-- **默认无静默远端热更新**：后台更新检查默认 **`notify` 仅提醒**（`auto` 需显式开启，`off` 可完全关闭联网检查）。
+- **工作区写边界、`.git` 防护与安全原子写盘**：`apply_edits` 默认将写入路径与 `verify.cwd` 严格限制在当前工作区 `cwd` 内（拦截 `../`、工作区外绝对路径、软链接/目录软链接逃逸与 `.git` 内部元数据；跨工作区写入需显式设置 `AGY_FAST_ALLOW_OUTSIDE_CWD=1`），进程内提交严格串行化并在写盘前拒绝外部并发修改或软链接掉包，同时在 `rules/AGENTS.md` 中明示只读 Plan Mode 禁止调用写工具。
+- **防 Tag 劫持、`SHA256SUMS.txt` 校验与 SLSA 构建溯源（`v0.3.4+`）**：后台更新检查默认 **`notify` 仅提醒**（`auto` 需显式开启，`off` 可完全关闭联网检查）并展示目标 commit SHA 与 GitHub compare diff 链接；更新器剥离 annotated tag（`^{}`）并持久化 `knownTagCommits` 硬拦截同版本 tag 劫持/force re-tag（含 `--force`），克隆后 fail-closed 核验 `HEAD` 并使用恒定时间 `timingSafeEqual` 校验 Release `SHA256SUMS.txt` 摘要（跨平台强制 LF 检出，支持 `AGY_FAST_REQUIRE_CHECKSUMS=1` 强制模式）；CI/Release 工作流将全部 Action 锁定为 40 位 commit SHA 并自动发布 SLSA 构建溯源证明（`actions/attest-build-provenance`）。
+- **最小权限纯只读与项目级隔离**：随时可通过 `--tools batch_search,quick_outline,read_slices`（或 `AGY_FAST_TOOLS`）将 MCP 服务收敛为纯只读工具集，或用 `--project` 仅在指定仓库启用。
 - **不篡改安全与程序文件**：不修改客户端程序文件，不绕过、不禁用任何内置安全评估机制或认证流程。
-- **零每步阻塞钩子**：不注册 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 钩子。
-- **失败放行启动钩子**：`SessionStart` 遇到不可读目录或异常输入时返回 `{}` 并正常退出，绝不阻断会话启动。
-- **本地优先且源码透明**：全部 MCP 工具与基准测试均在本地离线执行，零代码或日志上传；预构建 `dist/*.mjs` 产物不混淆，每一行执行代码均可直接审计。
+- **零每步阻塞钩子与失败放行启动**：不注册 `PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation` 或 `Stop` 钩子；`SessionStart` 遇到不可读目录或异常输入时返回 `{}` 并正常退出，绝不阻断会话启动。
+- **本地优先、零运行期依赖与 2 分钟独立自查**：全部 MCP 工具与基准测试均在本地离线执行，零代码或日志上传且零运行期 `dependencies`；预构建 `dist/*.mjs` 不混淆且可由 `src/` 逐字节复现。完整 2 分钟独立审计指南见 [`SECURITY.md`](SECURITY.md)（`npm run build && git diff --exit-code -- dist/`、`SHA256SUMS.txt` 与 `gh attestation verify`）。
 
 ## 常见问题
 
