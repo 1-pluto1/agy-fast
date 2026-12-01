@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { walkFiles } from "../src/utils/fs-utils.js";
+import { walkFiles, type WalkDirEntry } from "../src/utils/fs-utils.js";
 
 type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
 
@@ -439,6 +439,184 @@ describe("walkFiles budget & concurrency invariants", () => {
         assert.deepEqual(dirTruncRun.files, full.files.slice(0, dirTruncRun.files.length));
       } finally {
         spy.restore();
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates fs.readdir across concurrent walks sharing dirCache while preserving includeHidden, ignoreDirs, and normalized paths", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-dircache-"));
+    try {
+      await fs.mkdir(path.join(root, "a", "sub"), { recursive: true });
+      await fs.mkdir(path.join(root, "b", "sub"), { recursive: true });
+      await fs.mkdir(path.join(root, ".hidden"), { recursive: true });
+      await fs.mkdir(path.join(root, ".agents"), { recursive: true });
+      await fs.mkdir(path.join(root, "custom_skip"), { recursive: true });
+
+      await fs.writeFile(path.join(root, "root.ts"), "r\n", "utf8");
+      await fs.writeFile(path.join(root, ".env"), "SECRET=1\n", "utf8");
+      await fs.writeFile(path.join(root, "a", "file2.js"), "2\n", "utf8");
+      await fs.writeFile(path.join(root, "a", "sub", "file1.ts"), "1\n", "utf8");
+      await fs.writeFile(path.join(root, "b", "sub", "file3.ts"), "3\n", "utf8");
+      await fs.writeFile(path.join(root, ".hidden", "secret.ts"), "s\n", "utf8");
+      await fs.writeFile(path.join(root, ".agents", "skill.md"), "# skill\n", "utf8");
+      await fs.writeFile(path.join(root, "custom_skip", "ignored.ts"), "i\n", "utf8");
+
+      // Capture uncached baselines first
+      const baseDefault = await walkFiles(root);
+      const baseHidden = await walkFiles(root, { includeHidden: true });
+      const baseChild = await walkFiles(path.join(root, "a"));
+      const baseSkip = await walkFiles(root, { ignoreDirs: new Set(["custom_skip"]) });
+      const baseTsOnly = await walkFiles(root, { fileFilter: (p) => p.endsWith(".ts") });
+
+      const dirCache = new Map<string, Promise<WalkDirEntry[] | null>>();
+      const spy = instrumentReaddir(() => 4);
+      try {
+        const [rDefault, rTrailing, rHidden, rChild, rSkip, rTsOnly] = await Promise.all([
+          walkFiles(root, { dirCache }),
+          walkFiles(`${root}${path.sep}`, { dirCache }),
+          walkFiles(root, { dirCache, includeHidden: true }),
+          walkFiles(path.join(root, "a"), { dirCache }),
+          walkFiles(root, { dirCache, ignoreDirs: new Set(["custom_skip"]) }),
+          walkFiles(root, { dirCache, fileFilter: (p) => p.endsWith(".ts") }),
+        ]);
+
+        assert.deepEqual(rDefault, baseDefault);
+        assert.deepEqual(rTrailing, baseDefault);
+        assert.deepEqual(rHidden, baseHidden);
+        assert.deepEqual(rChild, baseChild);
+        assert.deepEqual(rSkip, baseSkip);
+        assert.deepEqual(rTsOnly, baseTsOnly);
+
+        // Hidden entries must stay isolated to includeHidden: true
+        assert.ok(!rDefault.files.includes(".env"));
+        assert.ok(!rDefault.files.includes(".hidden/secret.ts"));
+        assert.ok(rDefault.files.includes(".agents/skill.md"));
+        assert.ok(rHidden.files.includes(".env"));
+        assert.ok(rHidden.files.includes(".hidden/secret.ts"));
+        assert.ok(!rSkip.files.includes("custom_skip/ignored.ts"));
+
+        // Exactly 1 fs.readdir per unique directory across all 6 concurrent walks
+        const visited = spy.getVisitedPaths();
+        const uniqueDirs = new Set(visited);
+        assert.equal(
+          visited.length,
+          uniqueDirs.size,
+          `Expected 0 duplicate fs.readdir calls, got ${visited.length} calls for ${uniqueDirs.size} dirs`,
+        );
+        assert.equal(dirCache.size, uniqueDirs.size);
+        assert.equal(spy.getInFlight(), 0);
+      } finally {
+        spy.restore();
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves maxDirs, timeoutMs, unreadable-dir errors, and waiter wakeup without poisoning shared dirCache", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-cache-budget-"));
+    try {
+      for (let i = 0; i < 24; i++) {
+        const sub = path.join(root, `d${String(i).padStart(2, "0")}`);
+        await fs.mkdir(sub, { recursive: true });
+        await fs.writeFile(path.join(sub, "f.ts"), `export const n = ${i};\n`, "utf8");
+      }
+
+      const failingDir = path.join(root, "d02");
+      const origReaddir = fs.readdir as ReaddirFn;
+      const callsByDir = new Map<string, number>();
+      let inFlight = 0;
+
+      (fs as unknown as { readdir: ReaddirFn }).readdir = async (...args: unknown[]) => {
+        const dirPath = String(args[0]);
+        callsByDir.set(dirPath, (callsByDir.get(dirPath) ?? 0) + 1);
+        inFlight++;
+        try {
+          if (dirPath !== root) {
+            await new Promise((r) => setTimeout(r, 6));
+          }
+          if (dirPath === failingDir) {
+            throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+          }
+          return await origReaddir(...args);
+        } finally {
+          inFlight--;
+        }
+      };
+
+      try {
+        const dirCache = new Map<string, Promise<WalkDirEntry[] | null>>();
+        const [shortCap, timedWalk, fullWalk] = await Promise.all([
+          walkFiles(root, { dirCache, maxDirs: 3 }),
+          walkFiles(root, { dirCache, timeoutMs: 10 }),
+          walkFiles(root, { dirCache }),
+        ]);
+
+        assert.equal(shortCap.truncated, true);
+        assert.equal(shortCap.dirsTruncated, true);
+        assert.deepEqual(shortCap.files, ["d00/f.ts", "d01/f.ts"]);
+
+        assert.equal(timedWalk.truncated, true);
+        assert.equal(timedWalk.timedOut, true);
+
+        // Neither maxDirs nor timeoutMs may poison dirCache for sibling walks
+        const expectedFull = Array.from({ length: 24 }, (_, i) => i)
+          .filter((i) => i !== 2)
+          .map((i) => `d${String(i).padStart(2, "0")}/f.ts`);
+        assert.equal(fullWalk.truncated, false);
+        assert.deepEqual(fullWalk.files, expectedFull);
+        assert.equal(inFlight, 0);
+
+        // Every directory (including unreadable d02) was read at most once
+        assert.equal(callsByDir.size, 25);
+        for (const [dir, count] of callsByDir) {
+          assert.equal(count, 1, `Expected 1 readdir for ${dir}, got ${count}`);
+        }
+
+        // Warm-cache re-runs enforce exact maxDirs and cached errors with 0 new syscalls
+        callsByDir.clear();
+        const [warmCap, warmFull] = await Promise.all([
+          walkFiles(root, { dirCache, maxDirs: 5 }),
+          walkFiles(root, { dirCache }),
+        ]);
+        assert.equal(callsByDir.size, 0, "Warm cache must perform 0 additional fs.readdir calls");
+        assert.equal(warmCap.truncated, true);
+        assert.equal(warmCap.dirsTruncated, true);
+        // root (#1), d00 (#2), d01 (#3), d02 (#4, cached error), d03 (#5)
+        assert.deepEqual(warmCap.files, ["d00/f.ts", "d01/f.ts", "d03/f.ts"]);
+        assert.equal(warmFull.truncated, false);
+        assert.deepEqual(warmFull.files, expectedFull);
+
+        // Deep concurrent fan-out (> MAX_CONCURRENT_READDIRS=16) sharing dirCache must not deadlock
+        const wideRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-cache-wide-"));
+        try {
+          for (let i = 0; i < 32; i++) {
+            const branch = path.join(wideRoot, `b${String(i).padStart(2, "0")}`, "leaf");
+            await fs.mkdir(branch, { recursive: true });
+            await fs.writeFile(path.join(branch, "x.ts"), `${i}\n`, "utf8");
+          }
+          callsByDir.clear();
+          const wideCache = new Map<string, Promise<WalkDirEntry[] | null>>();
+          const [w1, w2, w3] = await Promise.all([
+            walkFiles(wideRoot, { dirCache: wideCache }),
+            walkFiles(wideRoot, { dirCache: wideCache }),
+            walkFiles(wideRoot, { dirCache: wideCache }),
+          ]);
+          assert.equal(w1.truncated, false);
+          assert.equal(w1.files.length, 32);
+          assert.deepEqual(w2.files, w1.files);
+          assert.deepEqual(w3.files, w1.files);
+          assert.equal(inFlight, 0);
+          for (const [dir, count] of callsByDir) {
+            assert.equal(count, 1, `Expected 1 readdir for ${dir}, got ${count}`);
+          }
+        } finally {
+          await fs.rm(wideRoot, { recursive: true, force: true });
+        }
+      } finally {
+        (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
       }
     } finally {
       await fs.rm(root, { recursive: true, force: true });

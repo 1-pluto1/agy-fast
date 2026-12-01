@@ -22,6 +22,7 @@ import {
   resolvePath,
   toPosixPath,
   walkFiles,
+  type WalkDirEntry,
 } from "../utils/fs-utils.js";
 import {
   computeWaterFillBudgets,
@@ -57,6 +58,7 @@ export const MAX_CONTEXT_LINES = 10;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
+const MAX_CONCURRENT_RG_CHUNKS = 4;
 
 export interface BatchSearchRuntimeOptions {
   forceNodeFallback?: boolean;
@@ -72,6 +74,7 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
+  dirCache: Map<string, Promise<WalkDirEntry[] | null>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -80,6 +83,43 @@ function getRemainingMs(deadline: number): number {
 
 function getEffectiveWalkTimeoutMs(budget: QueryBudgetContext): number {
   return Math.min(budget.walkTimeoutMs, getRemainingMs(budget.callDeadline));
+}
+
+export async function runBoundedTasks<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+  shouldStop?: () => boolean,
+): Promise<Array<R | undefined>> {
+  const results: Array<R | undefined> = new Array<R | undefined>(items.length).fill(undefined);
+  if (items.length === 0) return results;
+  const workerCount = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
+  let nextIndex = 0;
+  let hasError = false;
+  let firstErrorIndex = Number.POSITIVE_INFINITY;
+  let firstError: unknown;
+
+  const runWorker = async (): Promise<void> => {
+    while (!hasError) {
+      if (nextIndex >= items.length) return;
+      if (shouldStop?.()) return;
+      const idx = nextIndex++;
+      try {
+        results[idx] = await worker(items[idx]!, idx);
+      } catch (err) {
+        hasError = true;
+        if (idx < firstErrorIndex) {
+          firstErrorIndex = idx;
+          firstError = err;
+        }
+        return;
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  if (hasError) throw firstError;
+  return results;
 }
 
 const READONLY_GIT_SUBCOMMANDS = new Set([
@@ -824,20 +864,35 @@ async function runTextOrRegexWithRg(
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
 
+  const chunkResults = await runBoundedTasks(
+    rgChunks,
+    MAX_CONCURRENT_RG_CHUNKS,
+    (chunk) =>
+      runRg(
+        [
+          ...args,
+          ...maxCountArgs,
+          "--json",
+          ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+          "--",
+          query.pattern,
+          ...chunk,
+        ],
+        { allowPartialError: !isFileTarget },
+      ),
+    () => {
+      if (rgTimedOut || getRemainingMs(budget.callDeadline) <= 0) {
+        rgTimedOut = true;
+        truncated = true;
+        return true;
+      }
+      return false;
+    },
+  );
+
   const byFile = new Map<string, Map<number, SearchLine>>();
-  for (const chunk of rgChunks) {
-    const res = await runRg(
-      [
-        ...args,
-        ...maxCountArgs,
-        "--json",
-        ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-        "--",
-        query.pattern,
-        ...chunk,
-      ],
-      { allowPartialError: !isFileTarget },
-    );
+  for (const res of chunkResults) {
+    if (!res) continue;
     if (cutShort(res)) truncated = true;
 
     for (const rawLine of res.stdout.split("\n")) {
@@ -1126,6 +1181,7 @@ async function runTextOrRegexWithNode(
       fileFilter: globMatchesFile,
       timeoutMs: walkRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
     });
     discoveryTruncated = walked.truncated;
     if (walked.timedOut || walked.dirsTruncated) {
@@ -1484,6 +1540,7 @@ async function runGlobQuery(
     includeHidden,
     timeoutMs: walkRemainingMs,
     maxDirs: budget.walkMaxDirs,
+    dirCache: budget.dirCache,
     fileFilter: (relPosix) => {
       if (matcher.test(relPosix)) return true;
       if (matchBasename) {
@@ -1513,6 +1570,7 @@ async function runGlobQuery(
       includeHidden,
       timeoutMs: fallbackRemainingMs,
       maxDirs: budget.walkMaxDirs,
+      dirCache: budget.dirCache,
       fileFilter: (relPosix) => {
         const base = relPosix.split("/").pop() ?? relPosix;
         return fallback.match(relPosix, base);
@@ -1563,6 +1621,7 @@ async function runFuzzyQuery(
         fileFilter: matchesType,
         timeoutMs: walkRemainingMs,
         maxDirs: budget.walkMaxDirs,
+        dirCache: budget.dirCache,
       });
   const candidates = walked.files
     .filter(matchesType)
@@ -2580,6 +2639,7 @@ export async function runBatchSearch(
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
+    dirCache: new Map<string, Promise<WalkDirEntry[] | null>>(),
   };
 
   const executed = await Promise.all(

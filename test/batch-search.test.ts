@@ -6,9 +6,11 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import {
   runBatchSearch,
+  runBoundedTasks,
   tokenizeArgs,
   validateReadonlyGitArgs,
 } from "../src/tools/batch-search.js";
+import { isRipgrepAvailable } from "../src/utils/exec-utils.js";
 import { globToRegExp, resolvePath, walkFiles } from "../src/utils/fs-utils.js";
 
 describe("batch_search", () => {
@@ -1701,6 +1703,321 @@ describe("batch_search", () => {
       assert.match(literalRes.text, /\.\.\. \[tip: for broad scans, use outputMode: "files_with_matches" or "count"\]/);
     } finally {
       await fs.rm(tipDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deduplicates fs.readdir syscalls across concurrent glob, fuzzy, fallback, and Node-fallback queries in one batch_search call", async () => {
+    const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-dircache-batch-"));
+    try {
+      for (let i = 0; i < 8; i++) {
+        const sub = path.join(cacheDir, "src", `pkg${i}`, "nested");
+        await fs.mkdir(sub, { recursive: true });
+        await fs.writeFile(
+          path.join(cacheDir, "src", `pkg${i}`, `mod${i}.ts`),
+          `export const TOKEN_${i} = "shared_needle";\n`,
+          "utf8",
+        );
+        await fs.writeFile(
+          path.join(sub, `util${i}.js`),
+          `export const util = ${i};\n`,
+          "utf8",
+        );
+      }
+      await fs.mkdir(path.join(cacheDir, ".hidden"), { recursive: true });
+      await fs.writeFile(path.join(cacheDir, ".hidden", "secret.ts"), "export const s = 1;\n", "utf8");
+      await fs.writeFile(path.join(cacheDir, "src", "match-alpha.ts"), "export const a = 'shared_needle';\n", "utf8");
+      await fs.writeFile(path.join(cacheDir, "src", "match-beta.ts"), "export const b = 'shared_needle';\n", "utf8");
+
+      type ReaddirFn = (...args: unknown[]) => Promise<unknown>;
+      const origReaddir = fs.readdir as ReaddirFn;
+      const callsByDir = new Map<string, number>();
+      let totalCalls = 0;
+
+      (fs as unknown as { readdir: ReaddirFn }).readdir = async (...args: unknown[]) => {
+        const dirPath = String(args[0]);
+        totalCalls++;
+        callsByDir.set(dirPath, (callsByDir.get(dirPath) ?? 0) + 1);
+        await new Promise((r) => setTimeout(r, 2));
+        return await origReaddir(...args);
+      };
+
+      const resetCounts = () => {
+        callsByDir.clear();
+        totalCalls = 0;
+      };
+
+      try {
+        // 1. 10 concurrent glob queries (mixing root, child path, and hidden target) -> 1 readdir per dir
+        const tenGlobs = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", pattern: "**/*.ts" },
+            { type: "glob", pattern: "**/*.js" },
+            { type: "glob", pattern: "src/pkg0/**" },
+            { type: "glob", pattern: "src/pkg1/**" },
+            { type: "glob", pattern: "src/pkg2/**" },
+            { type: "glob", pattern: "src/pkg3/**" },
+            { type: "glob", pattern: "mod*.ts", path: "src" },
+            { type: "glob", pattern: "util*.js", path: "src" },
+            { type: "glob", pattern: ".hidden/**" },
+            { type: "glob", pattern: "match-*.ts" },
+          ],
+        });
+        assert.equal(tenGlobs.isError, false);
+        const sections = tenGlobs.text.split("\n\n");
+        assert.ok(!sections[0]!.includes(".hidden/secret.ts"), "Non-hidden glob must not see .hidden files");
+        assert.ok(sections[8]!.includes(".hidden/secret.ts"), "Hidden glob must still find .hidden/secret.ts");
+        assert.ok(sections[6]!.includes("src/pkg0/mod0.ts"));
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Expected 1 fs.readdir per dir across 10 globs, got ${totalCalls} for ${callsByDir.size} dirs`,
+        );
+
+        // 2. Glob fallback pass (regex alternation) performs 0 extra fs.readdir calls beyond primary walk
+        resetCounts();
+        const fallbackRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [{ type: "glob", pattern: "alpha|beta" }],
+        });
+        assert.equal(fallbackRes.isError, false);
+        assert.match(fallbackRes.text, /auto-expanded regex/);
+        assert.match(fallbackRes.text, /src\/match-alpha\.ts/);
+        assert.match(fallbackRes.text, /src\/match-beta\.ts/);
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Glob fallback must reuse primary dirCache (got ${totalCalls} calls for ${callsByDir.size} dirs)`,
+        );
+
+        // 3. Mixed glob + glob-fallback + fuzzy + Node-fallback text/regex in 1 batch -> 1 readdir per dir
+        resetCounts();
+        const mixedRes = await runBatchSearch(
+          {
+            cwd: cacheDir,
+            queries: [
+              { type: "glob", pattern: "**/*.ts" },
+              { type: "glob", pattern: "alpha|beta" },
+              { type: "fuzzy", pattern: "mod7" },
+              { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+              { type: "regex", pattern: "TOKEN_[0-3]", outputMode: "count", path: "src" },
+            ],
+          },
+          { forceNodeFallback: true },
+        );
+        assert.equal(mixedRes.isError, false);
+        assert.match(mixedRes.text, /src\/pkg7\/mod7\.ts/);
+        assert.match(mixedRes.text, /src\/match-alpha\.ts/);
+        assert.match(mixedRes.text, /src\/pkg0\/mod0\.ts: 1 matching lines/);
+        assert.equal(
+          totalCalls,
+          callsByDir.size,
+          `Mixed batch must perform 1 fs.readdir per dir, got ${totalCalls} for ${callsByDir.size} dirs`,
+        );
+      } finally {
+        (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
+      }
+    } finally {
+      await fs.rm(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("executes multi-chunk rg --json concurrently with bounded concurrency, deterministic ordering, and budget stop", async () => {
+    // 1. Unit tests for runBoundedTasks (concurrency cap, index-ordered output, shouldStop, error settlement)
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const delays = [35, 30, 25, 20, 15, 10, 5, 2];
+    const ordered = await runBoundedTasks(delays, 4, async (delayMs, idx) => {
+      inFlight++;
+      if (inFlight > maxInFlight) maxInFlight = inFlight;
+      try {
+        await new Promise((r) => setTimeout(r, delayMs));
+        return `chunk-${idx}`;
+      } finally {
+        inFlight--;
+      }
+    });
+    assert.deepEqual(
+      ordered,
+      delays.map((_, idx) => `chunk-${idx}`),
+    );
+    assert.ok(maxInFlight > 1 && maxInFlight <= 4, `Expected concurrency in (1, 4], got ${maxInFlight}`);
+    assert.equal(inFlight, 0);
+
+    // shouldStop halts remaining chunks without firing spuriously when all items are dispatched
+    let stopChecks = 0;
+    let completed = 0;
+    const started: number[] = [];
+    const stopped = await runBoundedTasks(
+      [0, 1, 2, 3, 4, 5],
+      2,
+      async (item) => {
+        started.push(item);
+        await new Promise((r) => setTimeout(r, 8));
+        completed++;
+        return item;
+      },
+      () => {
+        stopChecks++;
+        return completed >= 1;
+      },
+    );
+    assert.deepEqual(started, [0, 1]);
+    assert.deepEqual(stopped, [0, 1, undefined, undefined, undefined, undefined]);
+    assert.ok(stopChecks >= 4);
+
+    // Single-item list must NOT call shouldStop after the sole item finishes
+    let postDispatchChecks = 0;
+    const single = await runBoundedTasks(
+      ["only"],
+      4,
+      async (item) => item,
+      () => {
+        postDispatchChecks++;
+        return false;
+      },
+    );
+    assert.deepEqual(single, ["only"]);
+    assert.equal(postDispatchChecks, 1);
+
+    // Error handling waits for in-flight tasks to settle, launches no further tasks, and throws lowest-index error
+    let errInFlight = 0;
+    const errStarted: number[] = [];
+    await assert.rejects(
+      runBoundedTasks([0, 1, 2, 3, 4, 5], 4, async (idx) => {
+        errStarted.push(idx);
+        errInFlight++;
+        try {
+          if (idx === 2) {
+            await new Promise((r) => setTimeout(r, 5));
+            throw new Error("boom-2");
+          }
+          if (idx === 1) {
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error("boom-1");
+          }
+          await new Promise((r) => setTimeout(r, 20));
+          return idx;
+        } finally {
+          errInFlight--;
+        }
+      }),
+      /boom-1/,
+    );
+    assert.equal(errInFlight, 0, "In-flight chunks must settle before rejecting");
+    assert.deepEqual(errStarted, [0, 1, 2, 3], "No new chunks may start after an error");
+
+    // 2. End-to-end multi-chunk rg --json parity against Node fallback (> 20,000 arg chars, Windows MAX_PATH safe)
+    if (await isRipgrepAvailable()) {
+      const chunkDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-rgchunks-"));
+      try {
+        const nestedRel = path.join(
+          "seg_alpha_0123456789_0123456789",
+          "seg_beta_0123456789_0123456789",
+          "seg_gamma_0123456789_0123456789",
+        );
+        const nestedAbs = path.join(chunkDir, nestedRel);
+        await fs.mkdir(nestedAbs, { recursive: true });
+        // 180 files x ~126-char relative path => ~23,220 arg chars > 20,000 => >=2 real rg chunks
+        await Promise.all(
+          Array.from({ length: 180 }, (_, i) => {
+            const id = String(i).padStart(3, "0");
+            const fileName = `chunk_file_${id}_0123456789_0123456789.ts`;
+            return fs.writeFile(
+              path.join(nestedAbs, fileName),
+              `export const CHUNK_NEEDLE = "item_${id}";\n`,
+              "utf8",
+            );
+          }),
+        );
+
+        const stripSpillPath = (text: string): { normalized: string; spillPath?: string } => {
+          const match = text.match(/Full output saved: ([^\r\n]+?\.txt)(?= \()/);
+          return {
+            normalized: text.replace(
+              /Full output saved: [^\r\n]+?\.txt(?= \()/,
+              "Full output saved: <SPILL>",
+            ),
+            spillPath: match?.[1]?.trim(),
+          };
+        };
+
+        const spillPaths: string[] = [];
+        try {
+          const [rgFull, nodeFull] = await Promise.all([
+            runBatchSearch(
+              {
+                cwd: chunkDir,
+                maxChars: 8_800,
+                queries: [{ type: "text", pattern: "CHUNK_NEEDLE", maxResults: 200 }],
+              },
+              { forceNodeFallback: false },
+            ),
+            runBatchSearch(
+              {
+                cwd: chunkDir,
+                maxChars: 8_800,
+                queries: [{ type: "text", pattern: "CHUNK_NEEDLE", maxResults: 200 }],
+              },
+              { forceNodeFallback: true },
+            ),
+          ]);
+          assert.equal(rgFull.isError, false);
+          assert.ok(Buffer.byteLength(rgFull.text, "utf8") <= 8_800);
+          const rgFullInfo = stripSpillPath(rgFull.text);
+          const nodeFullInfo = stripSpillPath(nodeFull.text);
+          if (rgFullInfo.spillPath) spillPaths.push(rgFullInfo.spillPath);
+          if (nodeFullInfo.spillPath) spillPaths.push(nodeFullInfo.spillPath);
+          assert.equal(rgFullInfo.normalized, nodeFullInfo.normalized);
+          assert.ok(rgFullInfo.spillPath && nodeFullInfo.spillPath, "Expected spill file for 180-file multi-chunk output");
+          const [rgFullSpill, nodeFullSpill] = await Promise.all([
+            fs.readFile(rgFullInfo.spillPath, "utf8"),
+            fs.readFile(nodeFullInfo.spillPath, "utf8"),
+          ]);
+          assert.equal(rgFullSpill, nodeFullSpill);
+          assert.match(rgFullSpill, /item_000/);
+          assert.match(rgFullSpill, /item_179/);
+
+          // Truncated multi-chunk search (150 < 180) must also match deterministically
+          const [rgTrunc, nodeTrunc] = await Promise.all([
+            runBatchSearch(
+              {
+                cwd: chunkDir,
+                maxChars: 8_800,
+                queries: [{ type: "text", pattern: "CHUNK_NEEDLE", maxResults: 150 }],
+              },
+              { forceNodeFallback: false },
+            ),
+            runBatchSearch(
+              {
+                cwd: chunkDir,
+                maxChars: 8_800,
+                queries: [{ type: "text", pattern: "CHUNK_NEEDLE", maxResults: 150 }],
+              },
+              { forceNodeFallback: true },
+            ),
+          ]);
+          assert.equal(rgTrunc.isError, false);
+          const rgTruncInfo = stripSpillPath(rgTrunc.text);
+          const nodeTruncInfo = stripSpillPath(nodeTrunc.text);
+          if (rgTruncInfo.spillPath) spillPaths.push(rgTruncInfo.spillPath);
+          if (nodeTruncInfo.spillPath) spillPaths.push(nodeTruncInfo.spillPath);
+          assert.equal(rgTruncInfo.normalized, nodeTruncInfo.normalized);
+          assert.ok(rgTruncInfo.spillPath && nodeTruncInfo.spillPath);
+          const [rgTruncSpill, nodeTruncSpill] = await Promise.all([
+            fs.readFile(rgTruncInfo.spillPath, "utf8"),
+            fs.readFile(nodeTruncInfo.spillPath, "utf8"),
+          ]);
+          assert.equal(rgTruncSpill, nodeTruncSpill);
+          assert.match(rgTruncSpill, /item_149/);
+          assert.doesNotMatch(rgTruncSpill, /item_150/);
+          assert.match(rgTruncSpill, /\[truncated at 150 matches\]/);
+        } finally {
+          await Promise.all(spillPaths.map((p) => fs.rm(p, { force: true }).catch(() => {})));
+        }
+      } finally {
+        await fs.rm(chunkDir, { recursive: true, force: true });
+      }
     }
   });
 });
