@@ -58,7 +58,6 @@ export const MAX_CONTEXT_LINES = 10;
 const DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 60_000;
 const DEFAULT_WALK_TIMEOUT_MS = 12_000;
 const DEFAULT_WALK_MAX_DIRS = 20_000;
-const MAX_CONCURRENT_RG_CHUNKS = 4;
 
 export interface BatchSearchRuntimeOptions {
   forceNodeFallback?: boolean;
@@ -74,7 +73,7 @@ interface QueryBudgetContext {
   callDeadline: number;
   walkTimeoutMs: number;
   walkMaxDirs: number;
-  dirCache: Map<string, Promise<WalkDirEntry[] | null>>;
+  dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
 }
 
 function getRemainingMs(deadline: number): number {
@@ -83,43 +82,6 @@ function getRemainingMs(deadline: number): number {
 
 function getEffectiveWalkTimeoutMs(budget: QueryBudgetContext): number {
   return Math.min(budget.walkTimeoutMs, getRemainingMs(budget.callDeadline));
-}
-
-export async function runBoundedTasks<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-  shouldStop?: () => boolean,
-): Promise<Array<R | undefined>> {
-  const results: Array<R | undefined> = new Array<R | undefined>(items.length).fill(undefined);
-  if (items.length === 0) return results;
-  const workerCount = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
-  let nextIndex = 0;
-  let hasError = false;
-  let firstErrorIndex = Number.POSITIVE_INFINITY;
-  let firstError: unknown;
-
-  const runWorker = async (): Promise<void> => {
-    while (!hasError) {
-      if (nextIndex >= items.length) return;
-      if (shouldStop?.()) return;
-      const idx = nextIndex++;
-      try {
-        results[idx] = await worker(items[idx]!, idx);
-      } catch (err) {
-        hasError = true;
-        if (idx < firstErrorIndex) {
-          firstErrorIndex = idx;
-          firstError = err;
-        }
-        return;
-      }
-    }
-  };
-
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  if (hasError) throw firstError;
-  return results;
 }
 
 const READONLY_GIT_SUBCOMMANDS = new Set([
@@ -864,35 +826,20 @@ async function runTextOrRegexWithRg(
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
 
-  const chunkResults = await runBoundedTasks(
-    rgChunks,
-    MAX_CONCURRENT_RG_CHUNKS,
-    (chunk) =>
-      runRg(
-        [
-          ...args,
-          ...maxCountArgs,
-          "--json",
-          ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
-          "--",
-          query.pattern,
-          ...chunk,
-        ],
-        { allowPartialError: !isFileTarget },
-      ),
-    () => {
-      if (rgTimedOut || getRemainingMs(budget.callDeadline) <= 0) {
-        rgTimedOut = true;
-        truncated = true;
-        return true;
-      }
-      return false;
-    },
-  );
-
   const byFile = new Map<string, Map<number, SearchLine>>();
-  for (const res of chunkResults) {
-    if (!res) continue;
+  for (const chunk of rgChunks) {
+    const res = await runRg(
+      [
+        ...args,
+        ...maxCountArgs,
+        "--json",
+        ...(contextLines > 0 ? ["-C", String(contextLines)] : []),
+        "--",
+        query.pattern,
+        ...chunk,
+      ],
+      { allowPartialError: !isFileTarget },
+    );
     if (cutShort(res)) truncated = true;
 
     for (const rawLine of res.stdout.split("\n")) {
@@ -2635,11 +2582,25 @@ export async function runBatchSearch(
     options.walkMaxDirs > 0
       ? Math.max(1, Math.trunc(options.walkMaxDirs))
       : DEFAULT_WALK_MAX_DIRS;
+  const walkQueryCount = queries.reduce((count, q) => {
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (!useRg && (q.type === "text" || q.type === "regex")) return count + 1;
+    return count;
+  }, 0);
+  const hasGlobFallbackCandidate =
+    walkQueryCount === 1 &&
+    queries.some(
+      (q) =>
+        q.type === "glob" &&
+        buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
+    );
   const budget: QueryBudgetContext = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
-    dirCache: new Map<string, Promise<WalkDirEntry[] | null>>(),
+    ...(walkQueryCount >= 2 || hasGlobFallbackCandidate
+      ? { dirCache: new Map<string, Promise<WalkDirEntry[] | null>>() }
+      : {}),
   };
 
   const executed = await Promise.all(

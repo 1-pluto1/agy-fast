@@ -1198,6 +1198,7 @@ function splitBraceAlternatives(inner) {
   parts.push(inner.slice(start));
   return parts;
 }
+var DEFAULT_MAX_DIR_CACHE_ENTRIES = 1e4;
 async function walkFiles(rootDir, options = {}) {
   const resolvedRoot = path2.resolve(rootDir);
   const maxFiles = Math.max(0, Math.trunc(options.maxFiles ?? 5e3));
@@ -1206,6 +1207,7 @@ async function walkFiles(rootDir, options = {}) {
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
   const dirCache = options.dirCache;
+  const maxDirCacheEntries = options.maxDirCacheEntries !== void 0 && Number.isFinite(options.maxDirCacheEntries) && options.maxDirCacheEntries >= 0 ? Math.trunc(options.maxDirCacheEntries) : DEFAULT_MAX_DIR_CACHE_ENTRIES;
   const timeoutMs = options.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? Math.max(1, Math.trunc(options.timeoutMs)) : null;
   const deadline = timeoutMs !== null ? Date.now() + timeoutMs : null;
   const maxDirs = options.maxDirs !== void 0 && Number.isFinite(options.maxDirs) && options.maxDirs > 0 ? Math.max(1, Math.trunc(options.maxDirs)) : null;
@@ -1312,7 +1314,7 @@ async function walkFiles(rootDir, options = {}) {
         mapped.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
         return mapped;
       }).catch(() => null);
-      if (dirCache) {
+      if (dirCache && dirCache.size < maxDirCacheEntries) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
@@ -5252,41 +5254,11 @@ var MAX_CONTEXT_LINES = 10;
 var DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS = 6e4;
 var DEFAULT_WALK_TIMEOUT_MS = 12e3;
 var DEFAULT_WALK_MAX_DIRS = 2e4;
-var MAX_CONCURRENT_RG_CHUNKS = 4;
 function getRemainingMs(deadline) {
   return Math.max(0, deadline - Date.now());
 }
 function getEffectiveWalkTimeoutMs(budget) {
   return Math.min(budget.walkTimeoutMs, getRemainingMs(budget.callDeadline));
-}
-async function runBoundedTasks(items, concurrency, worker, shouldStop) {
-  const results = new Array(items.length).fill(void 0);
-  if (items.length === 0) return results;
-  const workerCount = Math.max(1, Math.min(Math.trunc(concurrency), items.length));
-  let nextIndex = 0;
-  let hasError = false;
-  let firstErrorIndex = Number.POSITIVE_INFINITY;
-  let firstError;
-  const runWorker = async () => {
-    while (!hasError) {
-      if (nextIndex >= items.length) return;
-      if (shouldStop?.()) return;
-      const idx = nextIndex++;
-      try {
-        results[idx] = await worker(items[idx], idx);
-      } catch (err) {
-        hasError = true;
-        if (idx < firstErrorIndex) {
-          firstErrorIndex = idx;
-          firstError = err;
-        }
-        return;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-  if (hasError) throw firstError;
-  return results;
 }
 var READONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "status",
@@ -5889,10 +5861,9 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
     currentChunkChars += est;
   }
   if (currentChunk.length > 0) rgChunks.push(currentChunk);
-  const chunkResults = await runBoundedTasks(
-    rgChunks,
-    MAX_CONCURRENT_RG_CHUNKS,
-    (chunk) => runRg(
+  const byFile = /* @__PURE__ */ new Map();
+  for (const chunk of rgChunks) {
+    const res = await runRg(
       [
         ...args,
         ...maxCountArgs,
@@ -5903,19 +5874,7 @@ async function runTextOrRegexWithRg(query, searchRoot, baseCwd, budget) {
         ...chunk
       ],
       { allowPartialError: !isFileTarget }
-    ),
-    () => {
-      if (rgTimedOut || getRemainingMs(budget.callDeadline) <= 0) {
-        rgTimedOut = true;
-        truncated = true;
-        return true;
-      }
-      return false;
-    }
-  );
-  const byFile = /* @__PURE__ */ new Map();
-  for (const res of chunkResults) {
-    if (!res) continue;
+    );
     if (cutShort(res)) truncated = true;
     for (const rawLine of res.stdout.split("\n")) {
       if (!rawLine.trim()) continue;
@@ -7278,11 +7237,19 @@ async function runBatchSearch(input, options = {}) {
   const callTimeoutMs = options.callTimeoutMs !== void 0 && Number.isFinite(options.callTimeoutMs) && options.callTimeoutMs > 0 ? Math.max(1, Math.trunc(options.callTimeoutMs)) : DEFAULT_BATCH_SEARCH_CALL_TIMEOUT_MS;
   const walkTimeoutMs = options.walkTimeoutMs !== void 0 && Number.isFinite(options.walkTimeoutMs) && options.walkTimeoutMs > 0 ? Math.max(1, Math.trunc(options.walkTimeoutMs)) : DEFAULT_WALK_TIMEOUT_MS;
   const walkMaxDirs = options.walkMaxDirs !== void 0 && Number.isFinite(options.walkMaxDirs) && options.walkMaxDirs > 0 ? Math.max(1, Math.trunc(options.walkMaxDirs)) : DEFAULT_WALK_MAX_DIRS;
+  const walkQueryCount = queries.reduce((count, q) => {
+    if (q.type === "glob" || q.type === "fuzzy") return count + 1;
+    if (!useRg && (q.type === "text" || q.type === "regex")) return count + 1;
+    return count;
+  }, 0);
+  const hasGlobFallbackCandidate = walkQueryCount === 1 && queries.some(
+    (q) => q.type === "glob" && buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null
+  );
   const budget = {
     callDeadline: Date.now() + callTimeoutMs,
     walkTimeoutMs,
     walkMaxDirs,
-    dirCache: /* @__PURE__ */ new Map()
+    ...walkQueryCount >= 2 || hasGlobFallbackCandidate ? { dirCache: /* @__PURE__ */ new Map() } : {}
   };
   const executed = await Promise.all(
     queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget))

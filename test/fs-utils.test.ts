@@ -589,29 +589,124 @@ describe("walkFiles budget & concurrency invariants", () => {
         assert.equal(warmFull.truncated, false);
         assert.deepEqual(warmFull.files, expectedFull);
 
-        // Deep concurrent fan-out (> MAX_CONCURRENT_READDIRS=16) sharing dirCache must not deadlock
+        // Bounded dirCache size cap prevents unbounded retention while preserving full walk results
+        callsByDir.clear();
+        const cappedCache = new Map<string, Promise<WalkDirEntry[] | null>>();
+        const cappedWalk = await walkFiles(root, {
+          dirCache: cappedCache,
+          maxDirCacheEntries: 3,
+        });
+        assert.equal(cappedCache.size, 3);
+        assert.equal(cappedWalk.truncated, false);
+        assert.deepEqual(cappedWalk.files, expectedFull);
+
+        // True >16 concurrent fan-out (3-level tree: b0..b7 -> b0/m0..m7 -> b0/m0/l0..l7)
+        // exercises waitQueue saturation (16 active + 6 queued) and waitedCached + wakeNextWaiter()
         const wideRoot = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fsutils-cache-wide-"));
         try {
-          for (let i = 0; i < 32; i++) {
-            const branch = path.join(wideRoot, `b${String(i).padStart(2, "0")}`, "leaf");
-            await fs.mkdir(branch, { recursive: true });
-            await fs.writeFile(path.join(branch, "x.ts"), `${i}\n`, "utf8");
+          const gatedDirs = new Set<string>();
+          const depth3Dirs: string[] = [];
+          for (let i = 0; i < 8; i++) {
+            const d1 = path.join(wideRoot, `b${i}`);
+            await fs.mkdir(d1, { recursive: true });
+            if (i > 0) {
+              gatedDirs.add(d1);
+              await fs.writeFile(path.join(d1, "x.ts"), `b${i}\n`, "utf8");
+            }
           }
+          for (let j = 0; j < 8; j++) {
+            const d2 = path.join(wideRoot, "b0", `m${j}`);
+            await fs.mkdir(d2, { recursive: true });
+            if (j > 0) {
+              gatedDirs.add(d2);
+              await fs.writeFile(path.join(d2, "x.ts"), `m${j}\n`, "utf8");
+            }
+          }
+          for (let k = 0; k < 8; k++) {
+            const d3 = path.join(wideRoot, "b0", "m0", `l${k}`);
+            await fs.mkdir(d3, { recursive: true });
+            await fs.writeFile(path.join(d3, "x.ts"), `l${k}\n`, "utf8");
+            gatedDirs.add(d3);
+            depth3Dirs.push(d3);
+          }
+
           callsByDir.clear();
           const wideCache = new Map<string, Promise<WalkDirEntry[] | null>>();
-          const [w1, w2, w3] = await Promise.all([
-            walkFiles(wideRoot, { dirCache: wideCache }),
+          let peakInFlight = 0;
+          let injectedWaitedCache = false;
+          const preCachedQueuedDirs: string[] = [];
+          let releaseGate!: () => void;
+          const gate = new Promise<void>((resolve) => {
+            releaseGate = resolve;
+          });
+          let gatedCount = 0;
+
+          (fs as unknown as { readdir: ReaddirFn }).readdir = async (...args: unknown[]) => {
+            const dirPath = String(args[0]);
+            callsByDir.set(dirPath, (callsByDir.get(dirPath) ?? 0) + 1);
+            inFlight++;
+            if (inFlight > peakInFlight) peakInFlight = inFlight;
+            try {
+              if (gatedDirs.has(dirPath) && !injectedWaitedCache) {
+                gatedCount++;
+                if (gatedCount === 16) {
+                  // 7 (b1..b7) + 7 (b0/m1..m7) + 2 (b0/m0/l0..l1) occupy all 16 semaphore slots.
+                  // Wait a macrotask tick so the remaining 6 depth-3 dirs are queued in waitQueue,
+                  // then populate wideCache for them so waking waiters hit waitedCached + wakeNextWaiter().
+                  injectedWaitedCache = true;
+                  setImmediate(() => {
+                    for (const candidate of depth3Dirs) {
+                      if (!wideCache.has(candidate)) {
+                        preCachedQueuedDirs.push(candidate);
+                        wideCache.set(
+                          candidate,
+                          Promise.resolve([{ name: "x.ts", isDirectory: false, isFile: true }]),
+                        );
+                      }
+                    }
+                    releaseGate();
+                  });
+                }
+                await gate;
+              }
+              return await origReaddir(...args);
+            } finally {
+              inFlight--;
+            }
+          };
+
+          const w1 = await walkFiles(wideRoot, { dirCache: wideCache });
+          assert.equal(
+            peakInFlight,
+            16,
+            `Expected activeReaddirs to saturate MAX_CONCURRENT_READDIRS=16, peaked at ${peakInFlight}`,
+          );
+          assert.equal(injectedWaitedCache, true);
+          assert.equal(
+            preCachedQueuedDirs.length,
+            6,
+            `Expected 6 queued depth-3 dirs to hit waitedCached, got ${preCachedQueuedDirs.length}`,
+          );
+          for (const queuedDir of preCachedQueuedDirs) {
+            assert.equal(
+              callsByDir.has(queuedDir),
+              false,
+              `Queued dir ${queuedDir} should have been served from waitedCached without calling fs.readdir`,
+            );
+          }
+          assert.equal(w1.truncated, false);
+          assert.equal(w1.files.length, 22);
+          assert.equal(inFlight, 0);
+
+          // Concurrent warm-cache follow-up returns identical 22 files with 0 extra syscalls
+          callsByDir.clear();
+          const [w2, w3] = await Promise.all([
             walkFiles(wideRoot, { dirCache: wideCache }),
             walkFiles(wideRoot, { dirCache: wideCache }),
           ]);
-          assert.equal(w1.truncated, false);
-          assert.equal(w1.files.length, 32);
+          assert.equal(callsByDir.size, 0);
           assert.deepEqual(w2.files, w1.files);
           assert.deepEqual(w3.files, w1.files);
-          assert.equal(inFlight, 0);
-          for (const [dir, count] of callsByDir) {
-            assert.equal(count, 1, `Expected 1 readdir for ${dir}, got ${count}`);
-          }
         } finally {
           await fs.rm(wideRoot, { recursive: true, force: true });
         }

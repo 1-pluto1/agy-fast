@@ -298,6 +298,8 @@ export interface WalkDirEntry {
   isFile: boolean;
 }
 
+const DEFAULT_MAX_DIR_CACHE_ENTRIES = 10_000;
+
 export interface WalkOptions {
   maxFiles?: number;
   maxDepth?: number;
@@ -310,6 +312,8 @@ export interface WalkOptions {
   maxDirs?: number;
   /** Optional per-call directory listing cache shared across concurrent walks. */
   dirCache?: Map<string, Promise<WalkDirEntry[] | null>>;
+  /** Optional max number of directory entries stored in dirCache (default 10_000). */
+  maxDirCacheEntries?: number;
 }
 
 export interface WalkResult {
@@ -330,6 +334,12 @@ export async function walkFiles(
   const ignoreDirs = options.ignoreDirs ?? DEFAULT_IGNORE_DIRS;
   const fileFilter = options.fileFilter;
   const dirCache = options.dirCache;
+  const maxDirCacheEntries =
+    options.maxDirCacheEntries !== undefined &&
+    Number.isFinite(options.maxDirCacheEntries) &&
+    options.maxDirCacheEntries >= 0
+      ? Math.trunc(options.maxDirCacheEntries)
+      : DEFAULT_MAX_DIR_CACHE_ENTRIES;
   const timeoutMs =
     options.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -471,7 +481,7 @@ export async function walkFiles(
           return mapped;
         })
         .catch(() => null);
-      if (dirCache) {
+      if (dirCache && dirCache.size < maxDirCacheEntries) {
         dirCache.set(dir, fetchPromise);
       }
       const entries = await fetchPromise;
