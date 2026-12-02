@@ -2592,6 +2592,7 @@ export async function runBatchSearch(
     queries.some(
       (q) =>
         q.type === "glob" &&
+        typeof q.pattern === "string" &&
         buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null,
     );
   const budget: QueryBudgetContext = {

@@ -7243,7 +7243,7 @@ async function runBatchSearch(input, options = {}) {
     return count;
   }, 0);
   const hasGlobFallbackCandidate = walkQueryCount === 1 && queries.some(
-    (q) => q.type === "glob" && buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null
+    (q) => q.type === "glob" && typeof q.pattern === "string" && buildGlobFallbackPlan(q.pattern.trim() || "**/*") !== null
   );
   const budget = {
     callDeadline: Date.now() + callTimeoutMs,

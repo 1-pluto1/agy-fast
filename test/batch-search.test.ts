@@ -1821,6 +1821,32 @@ describe("batch_search", () => {
         assert.equal(singlePlain.isError, false);
         assert.match(singlePlain.text, /src\/pkg0\/mod0\.ts/);
         assert.equal(totalCalls, callsByDir.size);
+
+        // 5. Missing/non-string glob.pattern with walkQueryCount === 1 must not throw before executeSingleQuery
+        //    and must preserve valid sibling query results.
+        const badGlobRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", path: "src" } as unknown as { type: "glob"; pattern: string; path?: string },
+            { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+          ],
+        });
+        assert.equal(badGlobRes.isError, false);
+        assert.match(badGlobRes.text, /## Query 1 \[glob\]/);
+        assert.match(badGlobRes.text, /ERROR:.*pattern/i);
+        assert.match(badGlobRes.text, /src\/pkg0\/mod0\.ts/);
+
+        const nonStringGlobRes = await runBatchSearch({
+          cwd: cacheDir,
+          queries: [
+            { type: "glob", pattern: 123 } as unknown as { type: "glob"; pattern: string },
+            { type: "text", pattern: "shared_needle", outputMode: "files_with_matches" },
+          ],
+        });
+        assert.equal(nonStringGlobRes.isError, false);
+        assert.match(nonStringGlobRes.text, /## Query 1 \[glob\]/);
+        assert.match(nonStringGlobRes.text, /ERROR:.*pattern/i);
+        assert.match(nonStringGlobRes.text, /src\/pkg0\/mod0\.ts/);
       } finally {
         (fs as unknown as { readdir: ReaddirFn }).readdir = origReaddir;
       }
